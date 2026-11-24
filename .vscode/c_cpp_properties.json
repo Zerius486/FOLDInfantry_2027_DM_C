@@ -1,0 +1,19 @@
+{
+    "configurations": [
+        {
+            "name": "STM32H723 (Debug)",
+            "compilerPath": "C:/Users/freedom/Tools/arm-gnu-toolchain/bin/arm-none-eabi-gcc.exe",
+            "intelliSenseMode": "windows-gcc-arm",
+            "compileCommands": "${workspaceFolder}/build/Debug/compile_commands.json",
+            "cStandard": "c11",
+            "cppStandard": "c++17",
+            "includePath": [
+                "${workspaceFolder}/Skywalker/**",
+                "${workspaceFolder}/Core/Inc",
+                "${workspaceFolder}/Drivers/**",
+                "${workspaceFolder}/Middlewares/**"
+            ]
+        }
+    ],
+    "version": 4
+}

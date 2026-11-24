@@ -1,8 +1,31 @@
-// 由旧工程 FOLDInfantry_2027 的 app_standard.c 整体迁移而来，控制逻辑与参数保持不变。
-// 任务分工与旧工程最终版本一致：
-//   Chassis —— 只把 DT7 指令转发给 C 板（C 板跑完整底盘算法）。
-//   Manager / Gimbal / Shoot —— 保持 Legacy* 未启用，框架回落到 app_task.c 的
-//                               weak 空实现；原实现完整保留，去掉 Legacy 前缀即可恢复。
+/**
+ * @file app_robot.c
+ * @brief 底盘板（FOLDInfantry_2027_DM_C，STM32H723 喵板）业务实现
+ * @attention
+ * 本工程是双板方案里的**底盘板**：
+ *   - 云台板（FOLDInfantry_2027_DM_G）解析 DT7，把归一化的 vx/vy/wz、
+ *     使能位和小陀螺位打成 0x100，经 FDCAN3 发给本板；
+ *   - 本板跑完整底盘算法，回传 0x110（四轮转速）和 0x111（轮温/链路状态）。
+ *
+ * 总线分工（与 docs/chassis_link_protocol.md、任务要求一致）：
+ *   FDCAN1 —— 4×M3508：反馈 0x201–0x204，控制 0x200（ID1–4 对应 slot0–3）；
+ *   FDCAN2 —— 达妙 YAW DM4310（DM-J4310-2EC）：CAN ID 6 / 主机 ID 0x11，
+ *             速度模式（任务三确认的模式），发送 ID = 0x200 + 6 = 0x206；
+ *   FDCAN3 —— 板间链路，由 app_chassis_link.c 独占，本文件不碰。
+ *
+ * 任务分工：
+ *   Manager（10 ms）—— ChassisLinkUpdate() + ChassisLinkSendFeedback()，
+ *                      链接超时清零与 100 Hz 反馈；
+ *   Chassis（2 ms） —— ChassisLinkGetCommand()，链路离线或未使能时安全停车，
+ *                      否则做归一化指令 -> IMU 场坐标旋转 -> 轮速解算
+ *                      -> 斜坡/停车清积分 -> 速度环 -> 0x200。
+ *
+ * 底盘板板载 BMI088（SPI2）负责车体航向：0x100 里的 vx/vy 按场地意图解释，
+ * 本板用航向旋到车体系；IMU 失效时自动退化为车头相对。陀螺零偏在静止时
+ * 在线自学，加热片走 TIM3_CH4。
+ *
+ * 帧格式、ID、定标、超时全部在 app_chassis_link.c/h 内实现，本文件不重复实现。
+ */
 
 #include "app_task.h"
 
@@ -11,163 +34,111 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "alg_lpf.h"
 #include "app_chassis_link.h"
-#include "app_protocol.h"
-#include "app_referee.h"
 #include "bsp_fdcan.h"
-#include "bsp_uart.h"
 #include "cmsis_os2.h"
-#include "app_unit_test.h"
 #include "dev_bmi088.h"
-#include "dev_dji_dt7.h"
 #include "dev_dji_motor.h"
 #include "dev_dm_motor.h"
 #include "fdcan.h"
 #include "spi.h"
 #include "tim.h"
-#include "usart.h"
 
-// 上赛季Standard机器人的Skywalker版重写。这个文件集中覆盖四个RTOS任务入口，
-// 方便后续将整车行为作为模板或范例整体替换。
-
+// ============================================================================
+// 任务周期、CAN 映射与达妙使能维护参数
+// ============================================================================
 enum {
-  // 1U: 接入裁判系统；0U: 不接入裁判系统，使用本文件内默认参数。
-  kStandardRefereeEnabled = 0U,
-  // 只接底盘时先关闭云台、发射和视觉链路，只跑DT7 + FDCAN3底盘。
-  kStandardChassisEnabled = 1U,
-  kStandardGimbalEnabled = 1U,
-  kStandardShootEnabled = 1U,
-  kStandardVisionEnabled = 0U,
-  kStandardKeyboardMouseEnabled = 1U,
-  kStandardRemoteSwitchSafeModeEnabled = 0U,
-  // 单机测试掩码：kUnitTestNone = 整车正常运行（当前）。
-  kStandardUnitTestMask = kUnitTestNone,
-  kStandardManagerPeriodMs = 10,
-  kStandardGimbalPeriodMs = 2,
-  kStandardChassisPeriodMs = 2,
-  kStandardShootPeriodMs = 2,
-  // 板间链路：Chassis 任务 2ms 节拍，5 分频 = 每 10ms 发一帧。
-  kStandardChassisLinkDivider = 5,
-  kStandardMotorCount = 4,
-  kStandardCanDataLength = 8,
-  kStandardDt7OfflineTimeoutMs = 100,
-  kStandardImuGyroZAxis = 2,
-  // 达妙 yaw 使能维护（见 StandardYawKeepEnabled）
-  kStandardDmEnableBootWindowMs = 1000,   // 上电后在这个窗口内每拍补发使能帧
-  kStandardDmEnableRetryPeriodMs = 100,   // 反馈丢失后补发使能的周期
-  kStandardDmFeedbackTimeoutMs = 500,     // 达妙反馈超时判定
-  // GM6020 pitch 挂在哪条 CAN 上：
-  //   0 = FDCAN2（当前接线：与摩擦轮反馈 0x201/0x202、达妙 yaw 共用）
-  //   1 = FDCAN1（pitch 独占：PD0=RX / PD1=TX，1Mbps，反馈 0x20B、控制 0x2FE）
-  //   ⚠ 改成 1 之前先把电机接到 FDCAN1 引脚并接好 120Ω 终端电阻，否则 pitch 直接失效。
-  kStandardPitchOnFdcan1 = 1,
+  // Manager 10 ms：板间链路 100 Hz 反馈（0x110 + 0x111）。
+  kChassisManagerPeriodMs = 10,
+  // Chassis 2 ms：四轮速度环；PidConfig.sampling_time 必须与此一致。
+  kChassisControlPeriodMs = 2,
+
+  kChassisMotorCount = 4,
+  kChassisCanDataLength = 8,
+
+  // FDCAN1：M3508 反馈 0x201–0x204，控制帧 0x200（ID1–4 占 slot0–3）。
+  kChassisWheelFeedbackIdBase = 0x201U,
+  kChassisWheelCommandId = 0x200U,
+
+  // FDCAN2：达妙 yaw。ID 6 避开 0x201/0x202 反馈帧；反馈 ID = 主机 ID 0x11。
+  kChassisYawMotorId = 0x06U,
+  kChassisYawMasterId = 0x11U,
+
+  // 达妙电机上电后必须收到 0xFC 使能帧才进入电机模式；通讯丢失或重新上电
+  // 后会自己退出，所以启动窗口内持续补发、反馈丢失后按周期补发。
+  kChassisDmEnableBootWindowMs = 1000,
+  kChassisDmEnableRetryPeriodMs = 100,
+  kChassisDmFeedbackTimeoutMs = 500,
 };
 
-static const float kStandardChassisRadiusM = 0.15f;
-static const float kStandardWheelRadiusM = 0.01f;
-static const float kStandardMaxVxMps = 5.0f;
-static const float kStandardMaxVyMps = 5.0f;
-static const float kStandardMaxOmegaRadps = 10.0f;
-static const float kStandardNoRefereeCurrentScale = 0.5f;
-static const float kStandardChassisYawRateFeedbackKp = 0.5f;
-static const float kStandardChassisAutoSpinOmegaRadps = 4.0f;
-static const float kStandardChassisYawWheelDeadband = 0.05f;
-static const float kStandardImuYawRateSign = 1.0f;
-static const float kStandardGimbalYawFieldKp = 6.0f;
-static const float kStandardGimbalYawMotorSign = 1.0f;
-static const float kStandardGimbalYawRcSign = -1.0f;
-static const float kStandardGimbalYawMaxOmegaRadps = 3.0f;
-static const float kStandardGimbalYawDeadband = 0.05f;
-static const float kStandardGimbalPitchRcSign = -1.0f;  // -1: 右摇杆上推 = pitch 上抬
-static const float kStandardGimbalPitchMinRad = -(float)M_PI / 4.0f;
-static const float kStandardGimbalPitchMaxRad = (float)M_PI / 4.0f;
-static const float kStandardGimbalPitchMaxOmegaRadps = 1.5f;
-static const float kStandardGimbalPitchDeadband = 0.05f;
-static const float kStandardMouseYawRadPerCount = 0.0015f;
-static const float kStandardMousePitchRadPerCount = 0.0008f;
-static const float kStandardImuHeaterTargetTemperatureC = 40.0f;
-static const float kStandardPitchOffsetRad = -1.66286434f;
+// 归一化指令 [-1,1] 的量程换算。与云台板发送端约定一致。
+static const float kChassisMaxVxMps = 5.0f;
+static const float kChassisMaxVyMps = 5.0f;
+static const float kChassisMaxOmegaRadps = 10.0f;
+// 小陀螺偏置由底盘板叠加（0x100 的 wz 不含该偏置）。
+static const float kChassisAutoSpinOmegaRadps = 4.0f;
 
-// GM6020 pitch 速度反馈处理：
-//   1rpm 量化台阶 ≈0.105rad/s，经速度环 kp 会放大成电流抖动 → 先低通；
-//   误差小于 1.5 个量化台阶时视为"已到位"（把反馈当作目标值送 PID），
-//   比例项不再跟着台阶来回打（不嗡），积分照常工作（不发软）。
-static const float kStandardPitchSpeedLpfAlpha = 0.25f;  // 2ms 采样 ≈27Hz 截止
-static const float kStandardPitchSpeedErrorDeadbandRadps = 0.16f;
-static const float kStandardBulletFeedOmegaRadps = 500.0f;
-static const float kStandardFrictionOmegaRadps = 800.0f;
-static const float kStandardDefaultChassisPowerW = 100.0f;
+// 正交轮（X 型）底盘几何，沿用原车参数。
+static const float kChassisRadiusM = 0.15f;
+static const float kChassisWheelRadiusM = 0.01f;
 
-// M3508底盘功率估计参数，保留旧车测试得到的基础模型。
-static const float kStandardPowerK0 = 0.30f;
-static const float kStandardPowerK1 = 0.37f;
-static const float kStandardPowerK2 = 8.30f;
-static const float kStandardPowerK3 = 0.0f;
+// 未接裁判系统时把电流指令折半，保证台架/无功率限制时的安全裕量。
+static const float kChassisNoRefereeCurrentScale = 0.5f;
 
-static PidConfig g_standard_bmi088_heater_pid = {
+// BMI088：板载 IMU 用于车体航向（场坐标 -> 车体系）。
+// 陀螺 Z 轴与符号沿用原车标定；改安装方向时只需要动这两个量。
+enum { kChassisImuGyroZAxis = 2 };
+static const float kChassisImuYawRateSign = 1.0f;
+static const float kChassisImuHeaterTargetTemperatureC = 40.0f;
+
+// 陀螺零偏在线估计（治"车自己慢慢转"）：上电标定只采一瞬间，若那一刻
+// 板子被碰/在动，零偏会永久偏；静止时用轮速反馈当判据慢慢自学残差。
+static const float kChassisGyroBiasLearnAlpha = 0.005f;   // 2ms 一拍 -> 约 0.4s
+static const float kChassisGyroBiasIdleOmegaRadps = 1.0f; // 轮速超过它算"在动"
+static const float kChassisGyroBiasMotionLimitRadps = 2.0f; // 陀螺明显在转就不学
+
+// 轮速给定斜坡（rad/s²），避免松杆/换向时给定阶跃让轮子冲过零点。
+static const float kChassisWheelRampRadps2 = 600.0f;
+// 停车收尾：目标轮速 ≈0 且实测已进窄带时清速度环积分，防止残余积分回弹。
+static const float kChassisStopTargetRadps = 1.0f;
+static const float kChassisStopOmegaBandRadps = 10.0f;
+
+// BMI088 恒温 PID，沿用原车参数；采样周期与 Chassis 任务一致。
+static PidConfig g_chassis_imu_heater_pid = {
     .kp = 0.20f,
     .ki = 0.03f,
     .kd = 0.0f,
-    .sampling_time = 0.002f,
+    .sampling_time = (float)kChassisControlPeriodMs * 0.001f,
     .is_antiwindup_enabled = true,
     .output_max = 1.0f,
     .integral_max = 10.0f,
 };
 
+// ============================================================================
+// 底盘应用状态
+// ============================================================================
 typedef struct {
-  float vx;
-  float vy;
-  float omega_z;
-} StandardVelocity;
+  DjiMotor wheel[kChassisMotorCount];
+  DmMotor yaw;
+  uint32_t yaw_last_rx_tick;      // 最近一次收到 yaw 反馈（0 = 从未收到）
+  uint32_t yaw_enable_start_tick; // 初始化时刻，启动窗口内补发使能
+  uint32_t yaw_reenable_tick;     // 最近一次补发使能的时刻
 
-typedef struct {
-  StandardVelocity desired_velocity;
-  StandardVelocity actual_velocity;
-  float estimated_power;
-  float yaw_angle;
-  float target_yaw_angle;
-  float yaw_rate;
-  float control_dt;
+  // BMI088：车体航向 + 控制周期（轮速斜坡与陀螺积分共用）。
   Bmi088Status imu_status;
   bool imu_ready;
-} StandardChassisState;
+  float yaw_angle;   // 航向（rad，连续，已 wrap 到 ±π）
+  float yaw_rate;    // 航向角速度（rad/s）
+  float control_dt;  // 实测控制周期（s）
+  uint32_t imu_last_tick;
+} ChassisApp;
 
-typedef struct {
-  float yaw_angle;
-  float target_yaw_angle;
-  float pitch_angle;
-  float yaw_rate;
-  float pitch_rate;
-} StandardGimbalState;
+static ChassisApp g_chassis_app;
 
-typedef struct {
-  DjiMotor chassis_motor[kStandardMotorCount];
-  DjiMotor friction_motor[2];
-  DjiMotor bullet_feed_motor;
-  DjiMotor pitch_motor;
-  DmMotor yaw_motor;
-  StandardChassisState chassis;
-  StandardGimbalState gimbal;
-  uint16_t bullet_count;
-  uint32_t chassis_imu_last_tick;
-  uint32_t gimbal_last_tick;
-  uint32_t yaw_last_rx_tick;       // 最近一次收到达妙反馈的时刻（0 = 从未收到）
-  uint32_t yaw_enable_start_tick;  // 初始化时刻（启动窗口内补发使能用）
-  uint32_t yaw_reenable_tick;      // 最近一次补发使能帧的时刻
-  uint32_t keyboard_mouse_last_frame_count;
-  volatile bool is_initialized;
-  volatile bool is_initializing;
-} StandardApp;
-
-static StandardApp g_standard;
-static Lpf1stObject g_standard_pitch_speed_lpf;  // pitch 速度反馈低通
-
-static bool StandardIsUnitTestMode(void) {
-  return (uint32_t)kStandardUnitTestMask != (uint32_t)kUnitTestNone;
-}
-
-static float StandardClamp(float value, float min, float max) {
+// ============================================================================
+// 小工具
+// ============================================================================
+static float ChassisClamp(float value, float min, float max) {
   if (value > max) {
     return max;
   }
@@ -177,22 +148,18 @@ static float StandardClamp(float value, float min, float max) {
   return value;
 }
 
-static float StandardRcNormalize(int16_t value) {
-  return StandardClamp((float)value / 660.0f, -1.0f, 1.0f);
-}
-
-static float StandardApplyDeadband(float value, float deadband) {
-  if (value > -deadband && value < deadband) {
-    return 0.0f;
+// 轮温反馈是 uint8；NaN/负温按 0，超量程按 255。
+static uint8_t ChassisTemperatureToU8(float temperature) {
+  if (!(temperature > 0.0f)) {
+    return 0U;
   }
-  return value;
+  if (temperature > 255.0f) {
+    return 255U;
+  }
+  return (uint8_t)temperature;
 }
 
-static bool StandardAutoSpinIsEnabled(void) {
-  return SwitchIsUp(g_dt7_object.rocker.sw1);
-}
-
-static float StandardWrapPi(float angle) {
+static float ChassisWrapPi(float angle) {
   while (angle > (float)M_PI) {
     angle -= 2.0f * (float)M_PI;
   }
@@ -202,294 +169,160 @@ static float StandardWrapPi(float angle) {
   return angle;
 }
 
-static void StandardUpdateKeyboardMouseInput(void) {
-  if (kStandardKeyboardMouseEnabled == 0U) {
-    g_standard.keyboard_mouse_last_frame_count = Dt7FrameCount();
+// 0x200：ID1–4 依次放在 4 个 slot，每路 int16 大端（DJI 协议）。
+static void ChassisPackWheelCurrents(uint8_t tx_data[kChassisCanDataLength]) {
+  memset(tx_data, 0, kChassisCanDataLength);
+  for (uint8_t i = 0U; i < (uint8_t)kChassisMotorCount; i++) {
+    int16_t units = DjiMotorCurrentAmperesToUnits(
+        kDjiMotorM3508, g_chassis_app.wheel[i].state.given_current);
+    tx_data[i * 2U] = (uint8_t)((uint16_t)units >> 8);
+    tx_data[i * 2U + 1U] = (uint8_t)((uint16_t)units & 0xFFU);
+  }
+}
+
+// ============================================================================
+// CAN 接收回调（中断上下文，不做阻塞调用）
+// ============================================================================
+// FDCAN1：0x201–0x204 -> M3508 反馈。
+static void ChassisFdcan1RxCallback(uint32_t std_id, uint8_t *rx_buffer) {
+  if (rx_buffer == NULL) {
     return;
   }
+  if (std_id >= (uint32_t)kChassisWheelFeedbackIdBase &&
+      std_id < (uint32_t)kChassisWheelFeedbackIdBase +
+                   (uint32_t)kChassisMotorCount) {
+    DjiMotorUpdate(&g_chassis_app.wheel[std_id - kChassisWheelFeedbackIdBase],
+                   rx_buffer);
+  }
+}
 
-  uint32_t frame_count = Dt7FrameCount();
-  if (frame_count == g_standard.keyboard_mouse_last_frame_count) {
+// FDCAN2：达妙 yaw 反馈帧 = 主机 ID 0x11（同时接受 CAN ID 6，便于台架回环）。
+static void ChassisFdcan2RxCallback(uint32_t std_id, uint8_t *rx_buffer) {
+  if (rx_buffer == NULL) {
     return;
   }
-  g_standard.keyboard_mouse_last_frame_count = frame_count;
-
-  g_standard.gimbal.target_yaw_angle = StandardWrapPi(
-      g_standard.gimbal.target_yaw_angle +
-      (float)g_dt7_object.mouse.x * kStandardMouseYawRadPerCount);
-  g_standard.gimbal.pitch_angle -=
-      (float)g_dt7_object.mouse.y * kStandardMousePitchRadPerCount;
-}
-
-static float StandardChassisYawRateCommand(void) {
-  float wheel_input = StandardApplyDeadband(
-      StandardRcNormalize(g_dt7_object.rocker.wheel),
-      kStandardChassisYawWheelDeadband);
-  float yaw_input = -wheel_input - (float)g_dt7_object.key.q +
-                    (float)g_dt7_object.key.e;
-  float yaw_rate =
-      StandardClamp(yaw_input, -1.0f, 1.0f) * kStandardMaxOmegaRadps;
-  return StandardClamp(yaw_rate, -kStandardMaxOmegaRadps,
-                       kStandardMaxOmegaRadps);
-}
-
-static float StandardGimbalYawRateCommand(void) {
-  float yaw_input = StandardApplyDeadband(
-      StandardRcNormalize(g_dt7_object.rocker.ch0),
-      kStandardGimbalYawDeadband);
-  float yaw_rate =
-      kStandardGimbalYawRcSign * yaw_input * kStandardGimbalYawMaxOmegaRadps;
-  return StandardClamp(yaw_rate, -kStandardGimbalYawMaxOmegaRadps,
-                       kStandardGimbalYawMaxOmegaRadps);
-}
-
-static float StandardGimbalPitchRateCommand(void) {
-  float pitch_input = StandardApplyDeadband(
-      StandardRcNormalize(g_dt7_object.rocker.ch1),
-      kStandardGimbalPitchDeadband);
-  float pitch_rate = kStandardGimbalPitchRcSign * pitch_input *
-                     kStandardGimbalPitchMaxOmegaRadps;
-  return StandardClamp(pitch_rate, -kStandardGimbalPitchMaxOmegaRadps,
-                       kStandardGimbalPitchMaxOmegaRadps);
-}
-
-static void StandardPackDjiCurrents(const DjiMotor *motor_0,
-                                    const DjiMotor *motor_1,
-                                    const DjiMotor *motor_2,
-                                    const DjiMotor *motor_3,
-                                    uint8_t tx_data[8]) {
-  const DjiMotor *motors[4] = {motor_0, motor_1, motor_2, motor_3};
-  memset(tx_data, 0, 8);
-  for (uint8_t i = 0; i < 4U; i++) {
-    if (motors[i] == NULL) {
-      continue;
-    }
-    int16_t current_units = DjiMotorCurrentAmperesToUnits(
-        motors[i]->type, motors[i]->state.given_current);
-    tx_data[i * 2U] = (uint8_t)(current_units >> 8);
-    tx_data[i * 2U + 1U] = (uint8_t)(current_units & 0xFFU);
+  if (std_id == g_chassis_app.yaw.state.master_id ||
+      std_id == g_chassis_app.yaw.state.id) {
+    DmMotorUpdate(&g_chassis_app.yaw, rx_buffer);
+    g_chassis_app.yaw_last_rx_tick = osKernelGetTickCount();
   }
 }
 
-static void StandardFdcan2RxCallback(uint32_t std_id, uint8_t *rx_buffer) {
-  switch (std_id) {
-    case 0x201U:
-      DjiMotorUpdate(&g_standard.friction_motor[0], rx_buffer);
-      break;
-    case 0x202U:
-      DjiMotorUpdate(&g_standard.friction_motor[1], rx_buffer);
-      break;
-    case 0x20BU:
-      DjiMotorUpdate(&g_standard.pitch_motor, rx_buffer);
-      break;
-    default:
-      if (std_id == g_standard.yaw_motor.state.id ||
-          std_id == g_standard.yaw_motor.state.master_id) {
-        DmMotorUpdate(&g_standard.yaw_motor, rx_buffer);
-        g_standard.yaw_last_rx_tick = osKernelGetTickCount();
-      }
-      break;
-  }
-}
-
-static void StandardFdcan3RxCallback(uint32_t std_id, uint8_t *rx_buffer) {
-  if (std_id >= 0x201U && std_id <= 0x204U) {
-    DjiMotorUpdate(&g_standard.chassis_motor[std_id - 0x201U], rx_buffer);
-  } else if (std_id == 0x205U) {
-    DjiMotorUpdate(&g_standard.bullet_feed_motor, rx_buffer);
-  }
-}
-
-// pitch 所在的总线（kStandardPitchOnFdcan1 选择）
-static FDCAN_HandleTypeDef *StandardPitchCan(void) {
-  return (kStandardPitchOnFdcan1 != 0U) ? &hfdcan1 : &hfdcan2;
-}
-
-// pitch 独占 FDCAN1 时的接收回调（GM6020 反馈 = 0x204 + ID，ID7 -> 0x20B）
-static void StandardPitchRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
-  if (std_id == 0x20BU) {
-    DjiMotorUpdate(&g_standard.pitch_motor, rx_buffer);
-  }
-}
-
-static void StandardMotorInit(void) {
-  static PidConfig m2006_speed_pid = {
-      .kp = 1.515502929687f,
-      .ki = 1.165771484375f,
-      .kd = 0.0f,
-      .sampling_time = 0.002f,
-      .is_antiwindup_enabled = true,
-      .output_max = 5.0f,
-      .integral_max = 6.103515625f,
-  };
+// ============================================================================
+// 初始化
+// ============================================================================
+static void ChassisInitMotors(void) {
+  // M3508 速度环。参数沿用原车迁移值；sampling_time = Chassis 任务周期 2 ms。
   static PidConfig m3508_speed_pid = {
       .kp = 0.5515502929687f,
       .ki = 0.0f,
       .kd = 0.0f,
-      .sampling_time = 0.002f,
+      .sampling_time = (float)kChassisControlPeriodMs * 0.001f,
       .is_antiwindup_enabled = true,
       .output_max = 14.6484375f,
       .integral_max = 6.103515625f,
   };
-  static PidConfig gm6020_speed_pid = {
-      .kp = 0.1f,
-      .ki = 0.2f,
-      .kd = 0.0f,  // 反馈量化 1rpm，不能用 D
-      .sampling_time = 0.002f,
-      .is_antiwindup_enabled = true,
-      .output_max = 1.50f,   // 台测实测的电流上限（< 额定 1.62A）
-      .integral_max = 1.20f,  // 积分最多贡献 ki*integral_max ≈ 0.12A
-  };
-  static PidConfig gm6020_position_pid = {
-      .kp = 10.0f,  // (rad/s)/rad：0.1rad(5.7°) 误差 -> 1.0rad/s
-      .ki = 0.0f,   // 位置环不加积分，消差交给速度环
-      .kd = 0.0f,
-      .sampling_time = 0.002f,
-      .is_antiwindup_enabled = true,
-      .output_max = 8.00f,  // 内环速度指令限幅 8rad/s ≈ 76rpm
-      .integral_max = 8.00f,
-  };
-  for (uint8_t i = 0; i < kStandardMotorCount; i++) {
-    DjiMotorInit(&g_standard.chassis_motor[i], kDjiMotorM3508,
-                 kDjiMotorModeSpeed, &m3508_speed_pid, NULL);
+  for (uint8_t i = 0U; i < (uint8_t)kChassisMotorCount; i++) {
+    DjiMotorInit(&g_chassis_app.wheel[i], kDjiMotorM3508, kDjiMotorModeSpeed,
+                 &m3508_speed_pid, NULL);
   }
-  DjiMotorInit(&g_standard.friction_motor[0], kDjiMotorM3508,
-               kDjiMotorModeSpeed, &m3508_speed_pid, NULL);
-  DjiMotorInit(&g_standard.friction_motor[1], kDjiMotorM3508,
-               kDjiMotorModeSpeed, &m3508_speed_pid, NULL);
-  DjiMotorInit(&g_standard.bullet_feed_motor, kDjiMotorM2006,
-               kDjiMotorModeSpeed, &m2006_speed_pid, NULL);
-  DjiMotorInit(&g_standard.pitch_motor, kDjiMotorGm6020,
-               kDjiMotorModePosition, &gm6020_speed_pid,
-               &gm6020_position_pid);
-  Lpf1stInit(&g_standard_pitch_speed_lpf, kStandardPitchSpeedLpfAlpha);
-  // 达妙 J4310（云台 yaw）：CAN ID = 6，主机(Master) ID = 0x11。
-  //   速度控制帧 = 0x200 + 0x06 = 0x206；反馈帧 = 主机 ID = 0x11。
-  //   CAN ID 选 6 是为了避开摩擦轮反馈帧 0x201/0x202，免得同 ID 双向仲裁。
-  //   ⚠ 电机侧（达妙上位机）也要设成 CAN ID=6 / 主机 ID=0x11，否则收不到反馈。
-  DmMotorInit(&g_standard.yaw_motor, kDmMotorTypeJ4310, kDmMotorModeVelocity,
-              0x06U, 0x11U);
+
+  // 达妙 DM4310（DM-J4310-2EC）：CAN ID 6 / 主机 ID 0x11，速度模式。
+  // 电机侧（达妙上位机）也必须设成同样的 ID，否则收不到反馈。
+  DmMotorInit(&g_chassis_app.yaw, kDmMotorTypeJ4310, kDmMotorModeVelocity,
+              (uint32_t)kChassisYawMotorId, (uint32_t)kChassisYawMasterId);
+  g_chassis_app.yaw.state.given_omega = 0.0f;
 }
 
-static void StandardSharedInit(void) {
-  if (g_standard.is_initialized) {
-    return;
-  }
-
-  uint32_t lock = osKernelLock();
-  if (g_standard.is_initialized || g_standard.is_initializing) {
-    (void)osKernelRestoreLock(lock);
-    while (!g_standard.is_initialized) {
-      osDelay(1);
-    }
-    return;
-  }
-  memset(&g_standard, 0, sizeof(g_standard));
-  g_standard.is_initializing = true;
-  (void)osKernelRestoreLock(lock);
-
-  StandardMotorInit();
-  if (kStandardGimbalEnabled != 0U && kStandardPitchOnFdcan1 != 0U) {
-    FdcanInit(&hfdcan1, StandardPitchRxCallback);  // pitch 独占 FDCAN1
-  }
-  if (kStandardGimbalEnabled != 0U || kStandardShootEnabled != 0U) {
-    FdcanInit(&hfdcan2, StandardFdcan2RxCallback);
-  }
-  // FDCAN3 现在归 app_chassis_link 的板间链路所有。恢复云台/发射任务时不要把
-  // 这里的 FdcanInit 重新打开，否则会覆盖链路的接收回调。
-  if ((kStandardChassisEnabled != 0U || kStandardShootEnabled != 0U) &&
-      (BOARD_LINK_USE_CAN == 0)) {
-    FdcanInit(&hfdcan3, StandardFdcan3RxCallback);
-  }
-  UartInit(&huart5, Dt7RxCallback);
-  if (kStandardVisionEnabled != 0U) {
-    UartInit(&huart10, VisionProtocolRxCallback);
-  }
-  if (kStandardRefereeEnabled != 0U) {
-    RefereeInit(&g_referee, &huart1, &huart1);
-  }
-  if (kStandardChassisEnabled != 0U) {
-    g_standard.chassis.imu_status = Bmi088Init(&g_bmi088, &hspi2);
-    if (g_standard.chassis.imu_status == kBmi088NoError) {
-      Bmi088HeaterInit(&g_bmi088, &htim3, TIM_CHANNEL_4,
-                       &g_standard_bmi088_heater_pid,
-                       kStandardImuHeaterTargetTemperatureC);
-      g_standard.chassis.imu_status =
-          Bmi088CalibrateGyroOffset(&g_bmi088, 300U, 1U);
-      g_standard.chassis.imu_ready =
-          g_standard.chassis.imu_status == kBmi088NoError;
-    }
-    g_standard.chassis.target_yaw_angle = g_standard.chassis.yaw_angle;
-    g_standard.gimbal.target_yaw_angle = g_standard.chassis.target_yaw_angle;
-  }
-  g_standard.gimbal.pitch_angle = kStandardPitchOffsetRad;
-
-  if (kStandardGimbalEnabled != 0U) {
-    uint8_t tx_data[kStandardCanDataLength] = {0};
-    DmMotorPackEnable(&g_standard.yaw_motor, tx_data);
-    FdcanTransmit(&hfdcan2, tx_data, kStandardCanDataLength,
-                  DmMotorTxId(&g_standard.yaw_motor));
-    // 记录初始化时刻：StandardYawKeepEnabled() 会在这个窗口内持续补发使能帧
-    g_standard.yaw_enable_start_tick = osKernelGetTickCount();
-  }
-  g_standard.chassis_imu_last_tick = osKernelGetTickCount();
-  g_standard.gimbal_last_tick = osKernelGetTickCount();
-  g_standard.is_initialized = true;
-  g_standard.is_initializing = false;
-}
-
-static float StandardEstimateChassisPower(void) {
-  float sum_power = 0.0f;
-  for (uint8_t i = 0; i < kStandardMotorCount; i++) {
-    float current = g_standard.chassis_motor[i].state.given_current;
-    float omega = g_standard.chassis_motor[i].state.omega;
-    float torque = kStandardPowerK0 * current;
-    float wheel_power = torque * omega + kStandardPowerK1 * fabsf(omega) +
-                        kStandardPowerK2 * torque * torque +
-                        kStandardPowerK3 / (float)kStandardMotorCount;
-    if (wheel_power > 0.0f) {
-      sum_power += wheel_power;
-    }
-  }
-  return sum_power;
-}
-
-static void StandardApplyChassisPowerLimit(float max_power) {
-  float command_power = StandardEstimateChassisPower();
-  if (max_power <= 0.0f) {
-    for (uint8_t i = 0; i < kStandardMotorCount; i++) {
-      g_standard.chassis_motor[i].state.given_current = 0.0f;
-    }
-    g_standard.chassis.estimated_power = 0.0f;
-    return;
-  }
-
-  if (command_power > max_power) {
-    float scale = max_power / command_power;
-    for (uint8_t i = 0; i < kStandardMotorCount; i++) {
-      g_standard.chassis_motor[i].state.given_current *= scale;
-    }
-    g_standard.chassis.estimated_power = max_power;
-  } else {
-    g_standard.chassis.estimated_power = command_power;
-  }
-}
-
-static float StandardChassisPowerLimit(void) {
-  if (kStandardRefereeEnabled != 0U &&
-      g_referee.game_robot_state.chassis_power_limit > 0U) {
-    return (float)g_referee.game_robot_state.chassis_power_limit;
-  }
-  return kStandardDefaultChassisPowerW;
-}
-
-static void StandardChassisImuUpdate(void) {
+// ============================================================================
+// 达妙 yaw：使能维护与速度帧
+// ============================================================================
+// 上电后启动窗口内每拍补发使能帧；反馈丢失超过 500 ms 后每 100 ms 补发一次。
+// 现象对照：只发一次使能时，遇到"电机启动比板子慢"或那帧丢仲裁，yaw 会一直没劲。
+static void ChassisYawKeepEnabled(void) {
   uint32_t now = osKernelGetTickCount();
-  uint32_t elapsed_ms = now - g_standard.chassis_imu_last_tick;
-  g_standard.chassis_imu_last_tick = now;
-  g_standard.chassis.control_dt = (float)elapsed_ms * 0.001f;
+  bool in_boot_window =
+      (uint32_t)(now - g_chassis_app.yaw_enable_start_tick) <=
+      (uint32_t)kChassisDmEnableBootWindowMs;
+  bool feedback_lost =
+      g_chassis_app.yaw_last_rx_tick == 0U ||
+      (uint32_t)(now - g_chassis_app.yaw_last_rx_tick) >
+          (uint32_t)kChassisDmFeedbackTimeoutMs;
+  bool retry_due = (uint32_t)(now - g_chassis_app.yaw_reenable_tick) >=
+                   (uint32_t)kChassisDmEnableRetryPeriodMs;
 
-  if (!g_standard.chassis.imu_ready) {
+  if (!in_boot_window && !(feedback_lost && retry_due)) {
+    return;
+  }
+
+  uint8_t tx_data[kChassisCanDataLength] = {0};
+  DmMotorPackEnable(&g_chassis_app.yaw, tx_data);
+  FdcanTransmit(&hfdcan2, tx_data, (uint32_t)kChassisCanDataLength,
+                DmMotorTxId(&g_chassis_app.yaw));
+  g_chassis_app.yaw_reenable_tick = now;
+}
+
+// 速度模式下 0 rad/s 即停车/保持；yaw 的转角/角速度指令帧（0x101/0x112）
+// 属于后续协议版本，v0 里本板只把 yaw 保持在零速待命。
+static void ChassisYawTransmit(void) {
+  uint8_t tx_data[kChassisCanDataLength] = {0};
+  DmMotorPackVelocity(&g_chassis_app.yaw, tx_data);
+  FdcanTransmit(&hfdcan2, tx_data, (uint32_t)kChassisCanDataLength,
+                DmMotorTxId(&g_chassis_app.yaw));
+}
+
+// ============================================================================
+// BMI088：航向、零偏自学与恒温
+// ============================================================================
+static void ChassisInitImu(void) {
+  g_chassis_app.imu_status = Bmi088Init(&g_bmi088, &hspi2);
+  if (g_chassis_app.imu_status == kBmi088NoError) {
+    Bmi088HeaterInit(&g_bmi088, &htim3, TIM_CHANNEL_4,
+                     &g_chassis_imu_heater_pid,
+                     kChassisImuHeaterTargetTemperatureC);
+    // 上电标定要求车体静止；失败时 imu_ready 保持 false，底盘退化为车头相对。
+    g_chassis_app.imu_status =
+        Bmi088CalibrateGyroOffset(&g_bmi088, 300U, 1U);
+    g_chassis_app.imu_ready =
+        g_chassis_app.imu_status == kBmi088NoError;
+  }
+  g_chassis_app.imu_last_tick = osKernelGetTickCount();
+}
+
+// 静止时慢速学习陀螺零偏：轮子反馈为 0、陀螺读数不像真在转时，
+// 把残差按 alpha 补回 gyro_offset，几十毫秒到一秒内自愈。
+static void ChassisGyroBiasLearn(void) {
+  if (!g_bmi088.is_inited) {
+    return;
+  }
+  for (uint8_t i = 0U; i < (uint8_t)kChassisMotorCount; i++) {
+    if (fabsf(g_chassis_app.wheel[i].state.omega) >
+        kChassisGyroBiasIdleOmegaRadps) {
+      return;
+    }
+  }
+  for (uint8_t i = 0U; i < 3U; i++) {
+    if (fabsf(g_bmi088.gyro[i]) > kChassisGyroBiasMotionLimitRadps) {
+      return;
+    }
+  }
+  for (uint8_t i = 0U; i < 3U; i++) {
+    g_bmi088.gyro_offset[i] += kChassisGyroBiasLearnAlpha * g_bmi088.gyro[i];
+  }
+  g_bmi088.is_gyro_offset_inited = true;
+}
+
+// 每 2 ms 调用一次（安全模式下也调用）：
+//   1) 维护 control_dt（轮速斜坡用）；
+//   2) 更新 IMU / 加热，积分航向，静止时学零偏。
+// 安全模式下也更新航向，保证恢复使能后场坐标旋转仍然连续。
+static void ChassisImuUpdate(void) {
+  uint32_t now = osKernelGetTickCount();
+  uint32_t elapsed_ms = now - g_chassis_app.imu_last_tick;
+  g_chassis_app.imu_last_tick = now;
+  g_chassis_app.control_dt = (float)elapsed_ms * 0.001f;
+
+  if (!g_chassis_app.imu_ready) {
     return;
   }
 
@@ -497,473 +330,199 @@ static void StandardChassisImuUpdate(void) {
   if (g_bmi088.is_heater_enabled) {
     (void)Bmi088HeaterControl(&g_bmi088);
   }
-  g_standard.chassis.imu_status = status;
+  g_chassis_app.imu_status = status;
   if (status != kBmi088NoError) {
-    g_standard.chassis.imu_ready = false;
-    g_standard.chassis.yaw_rate = 0.0f;
-    g_standard.chassis.target_yaw_angle = g_standard.chassis.yaw_angle;
+    g_chassis_app.imu_ready = false;
+    g_chassis_app.yaw_rate = 0.0f;
     return;
   }
 
+  ChassisGyroBiasLearn();
+
   float yaw_rate =
-      kStandardImuYawRateSign * g_bmi088.corrected_gyro[kStandardImuGyroZAxis];
-  g_standard.chassis.yaw_rate = yaw_rate;
-  g_standard.chassis.yaw_angle = StandardWrapPi(
-      g_standard.chassis.yaw_angle + yaw_rate * (float)elapsed_ms * 0.001f);
+      kChassisImuYawRateSign * g_bmi088.corrected_gyro[kChassisImuGyroZAxis];
+  g_chassis_app.yaw_rate = yaw_rate;
+  g_chassis_app.yaw_angle = ChassisWrapPi(
+      g_chassis_app.yaw_angle + yaw_rate * (float)elapsed_ms * 0.001f);
 }
 
-static void StandardChassisKinematics(void) {
-  float vx_input = -StandardRcNormalize(g_dt7_object.rocker.ch3) -
-                   (float)g_dt7_object.key.w + (float)g_dt7_object.key.s;
-  float vy_input = StandardRcNormalize(g_dt7_object.rocker.ch2) +
-                   (float)g_dt7_object.key.a - (float)g_dt7_object.key.d;
-  float desired_yaw_rate = StandardChassisYawRateCommand();
-  bool auto_spin_enabled = StandardAutoSpinIsEnabled();
-  if (auto_spin_enabled) {
-    if (g_standard.chassis.imu_ready) {
-      g_standard.chassis.target_yaw_angle = g_standard.chassis.yaw_angle;
-    }
-    desired_yaw_rate += kStandardChassisAutoSpinOmegaRadps;
-    desired_yaw_rate = StandardClamp(desired_yaw_rate, -kStandardMaxOmegaRadps,
-                                     kStandardMaxOmegaRadps);
+// ============================================================================
+// 底盘控制
+// ============================================================================
+// 链路离线 / 未使能：四轮给零电流并立即下发零帧，同时清掉速度环积分，
+// 避免恢复使能时残余积分让轮子抽一下。
+static void ChassisStop(void) {
+  for (uint8_t i = 0U; i < (uint8_t)kChassisMotorCount; i++) {
+    g_chassis_app.wheel[i].state.given_omega = 0.0f;
+    g_chassis_app.wheel[i].state.given_current = 0.0f;
+    g_chassis_app.wheel[i].state.speed_loop.error_sum = 0.0f;
   }
 
-  g_standard.chassis.desired_velocity.vx =
-      StandardClamp(vx_input, -1.0f, 1.0f) * kStandardMaxVxMps;
-  g_standard.chassis.desired_velocity.vy =
-      StandardClamp(vy_input, -1.0f, 1.0f) * kStandardMaxVyMps;
-  g_standard.chassis.desired_velocity.omega_z = desired_yaw_rate;
+  uint8_t tx_data[kChassisCanDataLength] = {0};
+  FdcanTransmit(&hfdcan1, tx_data, (uint32_t)kChassisCanDataLength,
+                (uint32_t)kChassisWheelCommandId);
 
-  float field_vx = g_standard.chassis.desired_velocity.vx;
-  float field_vy = g_standard.chassis.desired_velocity.vy;
-  float yaw = g_standard.chassis.imu_ready ? g_standard.chassis.yaw_angle : 0.0f;
+  ChassisYawTransmit();
+}
+
+// 停车位把速度环积分清零：只在"这一路本来就要停"且轮子已经基本停住时清，
+// 行驶中和刹停的高速段不受影响（那段正是要靠积分出力刹车）。
+static void ChassisClearIntegralAtStop(
+    const float target[kChassisMotorCount]) {
+  for (uint8_t i = 0U; i < (uint8_t)kChassisMotorCount; i++) {
+    if (fabsf(target[i]) > kChassisStopTargetRadps) {
+      continue;
+    }
+    if (fabsf(g_chassis_app.wheel[i].state.omega) >
+        kChassisStopOmegaBandRadps) {
+      continue;
+    }
+    g_chassis_app.wheel[i].state.speed_loop.error_sum = 0.0f;
+  }
+}
+
+// 给四个轮速参考加斜率限制，避免停车/换向时的阶跃让轮子冲过零点。
+// dt 取整车主循环实测周期，第一拍或异常值退回配置周期。
+static void ChassisRampWheelOmega(const float target[kChassisMotorCount]) {
+  float dt = g_chassis_app.control_dt;
+  if (!(dt > 0.0f) || dt > 0.05f) {
+    dt = (float)kChassisControlPeriodMs * 0.001f;
+  }
+  const float step = kChassisWheelRampRadps2 * dt;
+  for (uint8_t i = 0U; i < (uint8_t)kChassisMotorCount; i++) {
+    float current = g_chassis_app.wheel[i].state.given_omega;
+    float delta = ChassisClamp(target[i] - current, -step, step);
+    g_chassis_app.wheel[i].state.given_omega = current + delta;
+  }
+}
+
+// 归一化 vx/vy/wz -> 场坐标 -> 车体系 -> 正交轮轮速目标 -> 速度环 -> 0x200。
+// IMU 就绪时按车体航向旋转（摇杆"前"始终是场地前）；IMU 失效时退化为车头相对。
+static void ChassisControl(const ChassisCommand *cmd) {
+  float field_vx = ChassisClamp(cmd->vx, -1.0f, 1.0f) * kChassisMaxVxMps;
+  float field_vy = ChassisClamp(cmd->vy, -1.0f, 1.0f) * kChassisMaxVyMps;
+  float wz = ChassisClamp(cmd->wz, -1.0f, 1.0f) * kChassisMaxOmegaRadps;
+
+  // wz 不含小陀螺偏置，由底盘板叠加后重新限幅。
+  if (cmd->auto_spin) {
+    wz = ChassisClamp(wz + kChassisAutoSpinOmegaRadps, -kChassisMaxOmegaRadps,
+                      kChassisMaxOmegaRadps);
+  }
+
+  float yaw = g_chassis_app.imu_ready ? g_chassis_app.yaw_angle : 0.0f;
   float cos_yaw = cosf(yaw);
   float sin_yaw = sinf(yaw);
   float vx = cos_yaw * field_vx + sin_yaw * field_vy;
   float vy = -sin_yaw * field_vx + cos_yaw * field_vy;
-  float wz = desired_yaw_rate;
-  if (g_standard.chassis.imu_ready) {
-    wz += kStandardChassisYawRateFeedbackKp *
-          (desired_yaw_rate - g_standard.chassis.yaw_rate);
-  }
-  wz = StandardClamp(wz, -kStandardMaxOmegaRadps, kStandardMaxOmegaRadps);
-  g_standard.chassis.actual_velocity.vx = vx;
-  g_standard.chassis.actual_velocity.vy = vy;
-  g_standard.chassis.actual_velocity.omega_z = g_standard.chassis.yaw_rate;
-  float rotation_speed = wz * kStandardChassisRadiusM;
 
-  g_standard.chassis_motor[0].state.given_omega =
-      (-0.707f * vx + 0.707f * vy + rotation_speed) /
-      kStandardWheelRadiusM;
-  g_standard.chassis_motor[1].state.given_omega =
-      (-0.707f * vx - 0.707f * vy + rotation_speed) /
-      kStandardWheelRadiusM;
-  g_standard.chassis_motor[2].state.given_omega =
-      (0.707f * vx - 0.707f * vy + rotation_speed) /
-      kStandardWheelRadiusM;
-  g_standard.chassis_motor[3].state.given_omega =
-      (0.707f * vx + 0.707f * vy + rotation_speed) / kStandardWheelRadiusM;
-}
+  float rotation_speed = wz * kChassisRadiusM;
+  float target_omega[kChassisMotorCount];
+  target_omega[0] =
+      (-0.707f * vx + 0.707f * vy + rotation_speed) / kChassisWheelRadiusM;
+  target_omega[1] =
+      (-0.707f * vx - 0.707f * vy + rotation_speed) / kChassisWheelRadiusM;
+  target_omega[2] =
+      (0.707f * vx - 0.707f * vy + rotation_speed) / kChassisWheelRadiusM;
+  target_omega[3] =
+      (0.707f * vx + 0.707f * vy + rotation_speed) / kChassisWheelRadiusM;
 
-static void StandardChassisControl(void) {
-  StandardChassisImuUpdate();
-  StandardChassisKinematics();
+  // 先按"目标"清停车积分，再对同一目标做斜坡。
+  ChassisClearIntegralAtStop(target_omega);
+  ChassisRampWheelOmega(target_omega);
 
-  for (uint8_t i = 0; i < kStandardMotorCount; i++) {
-    DjiMotorCurrentCalculate(&g_standard.chassis_motor[i]);
-  }
-  if (kStandardRefereeEnabled != 0U) {
-    StandardApplyChassisPowerLimit(StandardChassisPowerLimit());
-  } else {
-    for (uint8_t i = 0; i < kStandardMotorCount; i++) {
-      g_standard.chassis_motor[i].state.given_current *=
-          kStandardNoRefereeCurrentScale;
-    }
-    g_standard.chassis.estimated_power = StandardEstimateChassisPower();
-  }
-  uint8_t tx_data[kStandardCanDataLength] = {0};
-  StandardPackDjiCurrents(&g_standard.chassis_motor[0],
-                          &g_standard.chassis_motor[1],
-                          &g_standard.chassis_motor[2],
-                          &g_standard.chassis_motor[3], tx_data);
-  FdcanTransmit(&hfdcan3, tx_data, kStandardCanDataLength, 0x200U);
-}
-
-// pitch 闭环计算：速度反馈先低通 + 误差死区（治 1rpm 量化引起的静止嗡声），
-// 上报仍用真实反馈值。
-static void StandardPitchCurrentCalculate(void) {
-  float raw_omega = g_standard.pitch_motor.state.omega;
-  float feedback = Lpf1stUpdate(&g_standard_pitch_speed_lpf, raw_omega);
-  if (fabsf(g_standard.pitch_motor.state.given_omega - feedback) <
-      kStandardPitchSpeedErrorDeadbandRadps) {
-    feedback = g_standard.pitch_motor.state.given_omega;
-  }
-  g_standard.pitch_motor.state.omega = feedback;
-  DjiMotorCurrentCalculate(&g_standard.pitch_motor);
-  g_standard.pitch_motor.state.omega = raw_omega;
-}
-
-static void StandardGimbalControl(void) {
-  if (g_vision_to_gimbal.mode == 1U || g_vision_to_gimbal.mode == 2U) {
-    g_standard.gimbal.yaw_rate = g_vision_to_gimbal.yaw_velocity;
-    g_standard.gimbal.pitch_angle =
-        g_vision_to_gimbal.pitch + kStandardPitchOffsetRad;
-    g_standard.gimbal.pitch_rate = g_vision_to_gimbal.pitch_velocity;
-  } else {
-    uint32_t now = osKernelGetTickCount();
-    uint32_t elapsed_ms = now - g_standard.gimbal_last_tick;
-    g_standard.gimbal_last_tick = now;
-    float dt = (float)elapsed_ms * 0.001f;
-
-    g_standard.gimbal.target_yaw_angle = StandardWrapPi(
-        g_standard.gimbal.target_yaw_angle +
-        StandardGimbalYawRateCommand() * dt);
-    if (StandardAutoSpinIsEnabled()) {
-      g_standard.gimbal.target_yaw_angle =
-          g_standard.chassis.target_yaw_angle;
-    }
-
-    float chassis_yaw = g_standard.chassis.imu_ready
-                            ? g_standard.chassis.yaw_angle
-                            : 0.0f;
-    float yaw_error =
-        StandardWrapPi(g_standard.gimbal.target_yaw_angle - chassis_yaw);
-    g_standard.gimbal.yaw_rate =
-        kStandardGimbalYawMotorSign *
-        (kStandardGimbalYawFieldKp * yaw_error -
-         g_standard.chassis.yaw_rate);
-
-    g_standard.gimbal.pitch_rate = StandardGimbalPitchRateCommand();
-    g_standard.gimbal.pitch_angle += g_standard.gimbal.pitch_rate * dt;
+  for (uint8_t i = 0U; i < (uint8_t)kChassisMotorCount; i++) {
+    DjiMotorCurrentCalculate(&g_chassis_app.wheel[i]);
+    g_chassis_app.wheel[i].state.given_current *=
+        kChassisNoRefereeCurrentScale;
   }
 
-  g_standard.gimbal.pitch_angle =
-      StandardClamp(g_standard.gimbal.pitch_angle,
-                    kStandardPitchOffsetRad + kStandardGimbalPitchMinRad,
-                    kStandardPitchOffsetRad + kStandardGimbalPitchMaxRad);
-  g_standard.pitch_motor.state.given_angle = g_standard.gimbal.pitch_angle;
-  StandardPitchCurrentCalculate();
+  uint8_t tx_data[kChassisCanDataLength] = {0};
+  ChassisPackWheelCurrents(tx_data);
+  FdcanTransmit(&hfdcan1, tx_data, (uint32_t)kChassisCanDataLength,
+                (uint32_t)kChassisWheelCommandId);
 
-  // GM6020 pitch：反馈 0x20B（ID7），控制帧 0x2FE 第3路电流；总线由 kStandardPitchOnFdcan1 选择。
-  uint8_t pitch_tx_data[kStandardCanDataLength] = {0};
-  StandardPackDjiCurrents(NULL, NULL, &g_standard.pitch_motor, NULL,
-                          pitch_tx_data);
-  FdcanTransmit(StandardPitchCan(), pitch_tx_data, kStandardCanDataLength,
-                0x2FEU);
-
-  g_standard.yaw_motor.state.given_omega = g_standard.gimbal.yaw_rate;
-  uint8_t yaw_tx_data[kStandardCanDataLength] = {0};
-  DmMotorPackVelocity(&g_standard.yaw_motor, yaw_tx_data);
-  FdcanTransmit(&hfdcan2, yaw_tx_data, kStandardCanDataLength,
-                DmMotorTxId(&g_standard.yaw_motor));
-  if (g_standard.yaw_motor.state.error_code != 0U) {
-    DmMotorPackClearError(&g_standard.yaw_motor, yaw_tx_data);
-    FdcanTransmit(&hfdcan2, yaw_tx_data, kStandardCanDataLength,
-                  DmMotorTxId(&g_standard.yaw_motor));
-  }
-}
-
-static void StandardShootControl(void) {
-  bool should_feed =
-      g_dt7_object.mouse.l != 0U || g_vision_to_gimbal.mode == 2U;
-  bool should_spin = SwitchIsUp(g_dt7_object.rocker.sw2) || should_feed;
-
-  g_standard.bullet_feed_motor.state.given_omega =
-      should_feed ? kStandardBulletFeedOmegaRadps : 0.0f;
-  g_standard.friction_motor[0].state.given_omega =
-      should_spin ? -kStandardFrictionOmegaRadps : 0.0f;
-  g_standard.friction_motor[1].state.given_omega =
-      should_spin ? kStandardFrictionOmegaRadps : 0.0f;
-
-  DjiMotorCurrentCalculate(&g_standard.bullet_feed_motor);
-  uint8_t bullet_tx_data[kStandardCanDataLength] = {0};
-  StandardPackDjiCurrents(&g_standard.bullet_feed_motor, NULL, NULL, NULL,
-                          bullet_tx_data);
-  FdcanTransmit(&hfdcan3, bullet_tx_data, kStandardCanDataLength, 0x1FFU);
-
-  DjiMotorCurrentCalculate(&g_standard.friction_motor[0]);
-  DjiMotorCurrentCalculate(&g_standard.friction_motor[1]);
-  uint8_t friction_tx_data[kStandardCanDataLength] = {0};
-  StandardPackDjiCurrents(&g_standard.friction_motor[0],
-                          &g_standard.friction_motor[1], NULL, NULL,
-                          friction_tx_data);
-  FdcanTransmit(&hfdcan2, friction_tx_data, kStandardCanDataLength,
-                0x200U);
-}
-
-static void StandardStopChassisMotors(void) {
-  for (uint8_t i = 0; i < kStandardMotorCount; i++) {
-    g_standard.chassis_motor[i].state.given_omega = 0.0f;
-    g_standard.chassis_motor[i].state.given_current = 0.0f;
-  }
-  g_standard.chassis.target_yaw_angle = g_standard.chassis.yaw_angle;
-  g_standard.chassis_imu_last_tick = osKernelGetTickCount();
-}
-
-static void StandardStopGimbalMotors(void) {
-  g_standard.gimbal.target_yaw_angle = g_standard.chassis.target_yaw_angle;
-  g_standard.gimbal.pitch_angle = kStandardPitchOffsetRad;
-  g_standard.gimbal.pitch_rate = 0.0f;
-  g_standard.pitch_motor.state.given_angle = g_standard.gimbal.pitch_angle;
-  g_standard.pitch_motor.state.given_omega = 0.0f;
-  g_standard.pitch_motor.state.given_current = 0.0f;
-  g_standard.yaw_motor.state.given_omega = 0.0f;
-  g_standard.gimbal_last_tick = osKernelGetTickCount();
-}
-
-static void StandardStopShootMotors(void) {
-  g_standard.bullet_feed_motor.state.given_omega = 0.0f;
-  g_standard.bullet_feed_motor.state.given_current = 0.0f;
-  g_standard.friction_motor[0].state.given_omega = 0.0f;
-  g_standard.friction_motor[0].state.given_current = 0.0f;
-  g_standard.friction_motor[1].state.given_omega = 0.0f;
-  g_standard.friction_motor[1].state.given_current = 0.0f;
-}
-
-static void StandardTransmitGimbalStopCurrents(void) {
-  uint8_t pitch_tx_data[kStandardCanDataLength] = {0};
-  uint8_t yaw_tx_data[kStandardCanDataLength] = {0};
-  DmMotorPackVelocity(&g_standard.yaw_motor, yaw_tx_data);
-
-  FdcanTransmit(StandardPitchCan(), pitch_tx_data, kStandardCanDataLength,
-                0x2FEU);
-  FdcanTransmit(&hfdcan2, yaw_tx_data, kStandardCanDataLength,
-                DmMotorTxId(&g_standard.yaw_motor));
-}
-
-static void StandardTransmitChassisStopCurrents(void) {
-  uint8_t tx_data[kStandardCanDataLength] = {0};
-
-  FdcanTransmit(&hfdcan3, tx_data, kStandardCanDataLength, 0x200U);
-}
-
-static void StandardTransmitShootStopCurrents(void) {
-  uint8_t friction_tx_data[kStandardCanDataLength] = {0};
-  uint8_t bullet_tx_data[kStandardCanDataLength] = {0};
-
-  FdcanTransmit(&hfdcan2, friction_tx_data, kStandardCanDataLength,
-                0x200U);
-  FdcanTransmit(&hfdcan3, bullet_tx_data, kStandardCanDataLength, 0x1FFU);
-}
-
-static bool StandardDt7IsOnline(void) {
-  if (Dt7FrameCount() == 0U) {
-    return false;
-  }
-  return (uint32_t)(osKernelGetTickCount() - Dt7LastUpdateTick()) <=
-         kStandardDt7OfflineTimeoutMs;
-}
-
-static bool StandardIsSafeMode(void) {
-  if (!StandardDt7IsOnline()) {
-    return true;
-  }
-  return kStandardRemoteSwitchSafeModeEnabled != 0U &&
-         SwitchIsDown(g_dt7_object.rocker.sw1);
-}
-
-static void StandardEnterGimbalSafeMode(void) {
-  StandardStopGimbalMotors();
-  StandardTransmitGimbalStopCurrents();
-}
-
-static void StandardEnterChassisSafeMode(void) {
-  StandardStopChassisMotors();
-  StandardTransmitChassisStopCurrents();
-}
-
-static void StandardEnterShootSafeMode(void) {
-  StandardStopShootMotors();
-  StandardTransmitShootStopCurrents();
-}
-
-// 达妙 yaw 使能维护。
-// 达妙电机上电后必须收到 0xFC 使能帧才进入"电机模式"，而通讯丢失/重新上电后会自己退出。
-// 初始化时只发一次的话，遇到"电机启动比板子慢"、"那帧丢仲裁"、"事后重新上电"
-// 就会一直不使能（现象：yaw 完全没劲）。这里：
-//   1) 上电后 kStandardDmEnableBootWindowMs 内：每拍补发使能帧；
-//   2) 反馈丢失超过 kStandardDmFeedbackTimeoutMs（含从未收到）：每
-//      kStandardDmEnableRetryPeriodMs 补发一次。
-static void StandardYawKeepEnabled(void) {
-  if (kStandardGimbalEnabled == 0U) {
-    return;
-  }
-
-  uint32_t now = osKernelGetTickCount();
-  bool in_boot_window = (uint32_t)(now - g_standard.yaw_enable_start_tick) <=
-                        (uint32_t)kStandardDmEnableBootWindowMs;
-  bool feedback_lost =
-      g_standard.yaw_last_rx_tick == 0U ||
-      (uint32_t)(now - g_standard.yaw_last_rx_tick) >
-          (uint32_t)kStandardDmFeedbackTimeoutMs;
-  bool retry_due = (uint32_t)(now - g_standard.yaw_reenable_tick) >=
-                   (uint32_t)kStandardDmEnableRetryPeriodMs;
-
-  if (!in_boot_window && !(feedback_lost && retry_due)) {
-    return;
-  }
-
-  uint8_t tx_data[kStandardCanDataLength] = {0};
-  DmMotorPackEnable(&g_standard.yaw_motor, tx_data);
-  FdcanTransmit(&hfdcan2, tx_data, kStandardCanDataLength,
-                DmMotorTxId(&g_standard.yaw_motor));
-  g_standard.yaw_reenable_tick = now;
-}
-
-static void StandardUpdateVisionTx(void) {
-  g_gimbal_to_vision.mode = 0U;
-  g_gimbal_to_vision.q[0] = 1.0f;
-  g_gimbal_to_vision.q[1] = 0.0f;
-  g_gimbal_to_vision.q[2] = 0.0f;
-  g_gimbal_to_vision.q[3] = 0.0f;
-  g_gimbal_to_vision.yaw = g_standard.yaw_motor.state.angle;
-  g_gimbal_to_vision.yaw_velocity = g_standard.yaw_motor.state.omega;
-  g_gimbal_to_vision.pitch = g_standard.pitch_motor.state.angle;
-  g_gimbal_to_vision.pitch_velocity = g_standard.pitch_motor.state.omega;
-  g_gimbal_to_vision.bullet_speed =
-      (kStandardRefereeEnabled != 0U) ? g_referee.shoot_data.bullet_speed
-                                      : 0.0f;
-  g_gimbal_to_vision.bullet_count = g_standard.bullet_count;
-}
-
-__attribute__((unused)) static uint32_t LegacyManagerTaskInit(void) {
-  if (StandardIsUnitTestMode()) {
-    return UnitTestInit(kStandardUnitTestMask);
-  }
-  StandardSharedInit();
-  return kStandardManagerPeriodMs;
-}
-
-__attribute__((unused)) static void LegacyManagerTaskLoop(void) {
-  if (StandardIsUnitTestMode()) {
-    UnitTestLoop();
-    return;
-  }
-  if (kStandardRefereeEnabled != 0U) {
-    RefereeUpdate(&g_referee);
-  }
-  StandardUpdateKeyboardMouseInput();
-  if (kStandardVisionEnabled != 0U) {
-    StandardUpdateVisionTx();
-    VisionProtocolTransmitGimbalState();
-  }
-}
-
-__attribute__((unused)) static uint32_t LegacyGimbalTaskInit(void) {
-  if (StandardIsUnitTestMode()) {
-    return kStandardGimbalPeriodMs;
-  }
-  if (kStandardGimbalEnabled == 0U) {
-    return kStandardGimbalPeriodMs;
-  }
-  StandardSharedInit();
-  return kStandardGimbalPeriodMs;
-}
-
-__attribute__((unused)) static void LegacyGimbalTaskLoop(void) {
-  if (StandardIsUnitTestMode()) {
-    return;
-  }
-  if (kStandardGimbalEnabled == 0U) {
-    return;
-  }
-  StandardYawKeepEnabled();  // 保证达妙 yaw 处于"电机模式"（见函数注释）
-  if (StandardIsSafeMode()) {
-    StandardEnterGimbalSafeMode();
-    return;
-  }
-  StandardGimbalControl();
-}
-
-__attribute__((unused)) static uint32_t LegacyChassisTaskInit(void) {
-  if (StandardIsUnitTestMode()) {
-    return kStandardChassisPeriodMs;
-  }
-  if (kStandardChassisEnabled == 0U) {
-    return kStandardChassisPeriodMs;
-  }
-  StandardSharedInit();
-  return kStandardChassisPeriodMs;
-}
-
-__attribute__((unused)) static void LegacyChassisTaskLoop(void) {
-  if (StandardIsUnitTestMode()) {
-    return;
-  }
-  if (kStandardChassisEnabled == 0U) {
-    return;
-  }
-  if (StandardIsSafeMode()) {
-    StandardEnterChassisSafeMode();
-    return;
-  }
-  StandardChassisControl();
-}
-
-__attribute__((unused)) static uint32_t LegacyShootTaskInit(void) {
-  if (StandardIsUnitTestMode()) {
-    return kStandardShootPeriodMs;
-  }
-  if (kStandardShootEnabled == 0U) {
-    return kStandardShootPeriodMs;
-  }
-  StandardSharedInit();
-  return kStandardShootPeriodMs;
-}
-
-__attribute__((unused)) static void LegacyShootTaskLoop(void) {
-  if (StandardIsUnitTestMode()) {
-    return;
-  }
-  if (kStandardShootEnabled == 0U) {
-    return;
-  }
-  if (StandardIsSafeMode()) {
-    StandardEnterShootSafeMode();
-    return;
-  }
-  StandardShootControl();
+  ChassisYawTransmit();
 }
 
 // ============================================================================
-// 新任务钩子：原 Chassis 任务槽位改作板间链路转发。
-// Manager / Gimbal / Shoot 的强钩子已改名 Legacy*，框架自动回落到 app_task.c 的
-// weak 空实现；原底盘控制实现完整保留在 StandardChassisControl() 中，将来恢复时
-// 把 Legacy 前缀去掉、恢复原钩子名即可。
+// 任务实现
 // ============================================================================
-
+/**
+ * @brief 初始化底盘任务（2 ms）
+ * @note  任务上下文：调度器已运行，可以安全调用 osKernelGetTickCount()
+ *        和启动 FDCAN 接收中断。
+ */
 uint32_t ChassisTaskInit(void) {
-  // 只初始化本任务需要的外设；不调用 StandardSharedInit()，避免电机/IMU/达妙使能。
-  UartInit(&huart5, Dt7RxCallback);  // DT7（PD2/SBUS 接口，仅 RX）
-  ChassisLinkInit();                 // FDCAN3（PD12 RX / PD13 TX）板间链路
-  return kStandardChassisPeriodMs;   // 2ms 节拍
+  memset(&g_chassis_app, 0, sizeof(g_chassis_app));
+
+  ChassisInitMotors();
+
+  // FDCAN1（M3508）与 FDCAN2（yaw）；FDCAN3 归板间链路所有。
+  FdcanInit(&hfdcan1, ChassisFdcan1RxCallback);
+  FdcanInit(&hfdcan2, ChassisFdcan2RxCallback);
+
+  // FDCAN3：经典 CAN 链路，收发、超时、seq/DLC/版本检查都在这里注册。
+  ChassisLinkInit();
+
+  // BMI088（SPI2 + TIM3_CH4 加热）：会阻塞约 300 ms 做上电零偏标定，
+  // 放在链路启动之后，标定期间链路仍在接收 0x100。
+  ChassisInitImu();
+
+  g_chassis_app.yaw_enable_start_tick = osKernelGetTickCount();
+  g_chassis_app.yaw_reenable_tick = 0U;
+  ChassisYawKeepEnabled(); // 立即补发第一帧使能
+
+  return (uint32_t)kChassisControlPeriodMs;
 }
 
+/**
+ * @brief 底盘周期：从板间链路取指令，离线/未使能则安全停车
+ */
 void ChassisTaskLoop(void) {
-  static uint8_t divider;
+  // IMU 每拍都更新（安全模式也更新）：航向连续、加热不停、静止时学零偏，
+  // 同时维护轮速斜坡用的 control_dt。
+  ChassisImuUpdate();
 
-  if (StandardIsUnitTestMode()) {
+  ChassisCommand cmd;
+  bool online = ChassisLinkGetCommand(&cmd);
+
+  // 达妙 yaw 的使能维护与链路无关，每拍都保持。
+  ChassisYawKeepEnabled();
+
+  if (!online || !cmd.enable) {
+    ChassisStop();
     return;
   }
 
-  // 2ms × 5 = 10ms 发一帧，与 docs/chassis_link_protocol.md 一致。
-  divider++;
-  if (divider < (uint8_t)kStandardChassisLinkDivider) {
-    return;
+  ChassisControl(&cmd);
+}
+
+/**
+ * @brief 初始化管理任务（10 ms）
+ */
+uint32_t ManagerTaskInit(void) {
+  return (uint32_t)kChassisManagerPeriodMs;
+}
+
+/**
+ * @brief 管理周期：100 ms 超时清零 + 100 Hz 回传 0x110 / 0x111
+ */
+void ManagerTaskLoop(void) {
+  // 超过 100 ms 收不到合法 0x100 时清零 vx/vy/wz、撤使能。
+  ChassisLinkUpdate();
+
+  float wheel_omega[kChassisMotorCount];
+  uint8_t temperature[kChassisMotorCount];
+  for (uint8_t i = 0U; i < (uint8_t)kChassisMotorCount; i++) {
+    wheel_omega[i] = g_chassis_app.wheel[i].state.omega;
+    temperature[i] =
+        ChassisTemperatureToU8(g_chassis_app.wheel[i].state.temperature);
   }
-  divider = 0U;
 
-  float vx = StandardClamp(-StandardRcNormalize(g_dt7_object.rocker.ch3) -
-                               (float)g_dt7_object.key.w +
-                               (float)g_dt7_object.key.s,
-                           -1.0f, 1.0f);
-  float vy = StandardClamp(StandardRcNormalize(g_dt7_object.rocker.ch2) +
-                               (float)g_dt7_object.key.a -
-                               (float)g_dt7_object.key.d,
-                           -1.0f, 1.0f);
-  float wz = StandardClamp(
-      StandardChassisYawRateCommand() / kStandardMaxOmegaRadps, -1.0f, 1.0f);
+  // link_online/error_code 描述本板对最近指令帧的判断（协议 §2.3）。
+  bool link_online = ChassisLinkIsOnline();
+  uint8_t error_code =
+      link_online ? 0U : (uint8_t)kChassisLinkErrorCommandTimeout;
 
-  ChassisLinkSendCommand(vx, vy, wz, !StandardIsSafeMode(),
-                         StandardAutoSpinIsEnabled());
+  ChassisLinkSendFeedback(wheel_omega, temperature, link_online, error_code);
 }
