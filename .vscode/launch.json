@@ -1,0 +1,42 @@
+{
+  // 使用 IntelliSense 了解相关属性。
+  // 悬停以查看现有属性的描述。
+  // 欲了解更多信息，请访问: https://go.microsoft.com/fwlink/?linkid=830387
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug (ST-Link)",
+      "cwd": "${workspaceFolder}",
+      "executable": "${workspaceFolder}/build/Debug/h7_framework.elf",
+      "request": "launch",
+      "type": "cortex-debug",
+      "servertype": "openocd",
+      "serverpath": "C:/Users/freedom/Tools/openocd/bin/openocd.exe",
+      "configFiles": [
+        "${workspaceFolder}/tools/openocd/stlink.cfg",
+        "target/stm32h7x.cfg"
+      ],
+      "searchDir": ["C:/Users/freedom/Tools/openocd/openocd/scripts"],
+      "armToolchainPath": "C:/Users/freedom/Tools/arm-gnu-toolchain/bin",
+      "runToEntryPoint": "main",
+      "preLaunchTask": "Build (Debug)"
+    },
+    {
+      "name": "Debug (CMSIS-DAP)",
+      "cwd": "${workspaceFolder}",
+      "executable": "${workspaceFolder}/build/Debug/h7_framework.elf",
+      "request": "launch",
+      "type": "cortex-debug",
+      "servertype": "openocd",
+      "serverpath": "C:/Users/freedom/Tools/openocd/bin/openocd.exe",
+      "configFiles": [
+        "${workspaceFolder}/tools/openocd/cmsis-dap.cfg",
+        "target/stm32h7x.cfg"
+      ],
+      "searchDir": ["C:/Users/freedom/Tools/openocd/openocd/scripts"],
+      "armToolchainPath": "C:/Users/freedom/Tools/arm-gnu-toolchain/bin",
+      "runToEntryPoint": "main",
+      "preLaunchTask": "Build (Debug)"
+    }
+  ]
+}

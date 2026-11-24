@@ -1,0 +1,56 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build (Debug)",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\build.cmd Debug",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": ["$gcc"],
+      "group": { "kind": "build", "isDefault": true },
+      "detail": "编译 Debug 固件（build/Debug/h7_framework.elf）"
+    },
+    {
+      "label": "Build (Release)",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\build.cmd Release",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": ["$gcc"],
+      "group": "build",
+      "detail": "编译 Release 固件（需要先配置过 Release preset）"
+    },
+    {
+      "label": "Flash: Auto",
+      "type": "shell",
+      "dependsOn": ["Build (Debug)"],
+      "dependsOrder": "sequence",
+      "command": "${workspaceFolder}\\tools\\flash.cmd auto",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+      "detail": "自动探测：先试 ST-Link，失败再试 CMSIS-DAP / DAPLink"
+    },
+    {
+      "label": "Flash: ST-Link",
+      "type": "shell",
+      "dependsOn": ["Build (Debug)"],
+      "dependsOrder": "sequence",
+      "command": "${workspaceFolder}\\tools\\flash.cmd stlink",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+      "detail": "ST-Link (SWD) 烧录 + 校验 + 复位"
+    },
+    {
+      "label": "Flash: CMSIS-DAP (DAPLink)",
+      "type": "shell",
+      "dependsOn": ["Build (Debug)"],
+      "dependsOrder": "sequence",
+      "command": "${workspaceFolder}\\tools\\flash.cmd dap",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated", "clear": true },
+      "detail": "CMSIS-DAP / DAPLink (SWD) 烧录 + 校验 + 复位"
+    }
+  ]
+}

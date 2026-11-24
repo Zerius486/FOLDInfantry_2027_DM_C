@@ -1,0 +1,18 @@
+# 构建产物
+/build/
+/build-*/
+compile_commands.json
+.cache/
+*.elf
+*.bin
+*.hex
+*.map
+*.su
+*.o
+*.d
+
+# IDE / 工具缓存
+/.codex/
+
+# 旧工程副本（自带独立 .git，不属于本仓库）
+/FOLDInfantry_2027/
