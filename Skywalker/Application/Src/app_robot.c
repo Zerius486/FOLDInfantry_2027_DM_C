@@ -212,15 +212,24 @@ static void ChassisFdcan2RxCallback(uint32_t std_id, uint8_t *rx_buffer) {
 // 初始化
 // ============================================================================
 static void ChassisInitMotors(void) {
-  // M3508 速度环。参数沿用原车迁移值；sampling_time = Chassis 任务周期 2 ms。
+  // M3508 速度环：2026-10-31 老 C 板四台逐台自动整定（车轮离地、8A 激励、
+  // 80rad/s 上限、SIFt-RLS、response_time=0.1 → 带宽 40rad/s），结果取平均：
+  //   0x201 kp=0.07635 ki=1.697   0x202 kp=0.07733 ki=1.593
+  //   0x203 kp=0.07344 ki=1.510   0x204 kp=0.07334 ki=1.470
+  //   平均 kp=0.07511 ki=1.5676（四台散差 5% 以内，共用一套增益）
+  // kd 不用：速度反馈有量化/噪声。
+  // integral_max 故意不取 output_max/ki(=9.34)，而是 2.5516：
+  //   ki*integral_max = 4.0A（PID 输出侧），经 0.5 电流系数后最多贡献 2A，
+  //   足够压过实测 0.5~1A 静摩擦，又不会在停车时用残余积分把轮子推过零点。
+  //   这也是 ChassisClearIntegralAtStop() 配套的整定值。
   static PidConfig m3508_speed_pid = {
-      .kp = 0.5515502929687f,
-      .ki = 0.0f,
+      .kp = 0.0751132f,
+      .ki = 1.56763f,
       .kd = 0.0f,
       .sampling_time = (float)kChassisControlPeriodMs * 0.001f,
       .is_antiwindup_enabled = true,
       .output_max = 14.6484375f,
-      .integral_max = 6.103515625f,
+      .integral_max = 2.5516f,
   };
   for (uint8_t i = 0U; i < (uint8_t)kChassisMotorCount; i++) {
     DjiMotorInit(&g_chassis_app.wheel[i], kDjiMotorM3508, kDjiMotorModeSpeed,
