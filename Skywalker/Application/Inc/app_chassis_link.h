@@ -19,14 +19,19 @@ enum { kChassisLinkScale = 10000 };
 // FDCAN3 只用于板间链路，不挂电机。11 位标准 ID。
 enum {
   kChassisLinkCommandId = 0x100U,         // 云台板 -> 底盘板：vx/vy/wz
+  kChassisLinkYawCommandId = 0x101U,      // 云台板 -> 底盘板：yaw 角速度
   kChassisLinkWheelFeedbackId = 0x110U,   // 底盘板 -> 云台板：四轮转速
   kChassisLinkStatusFeedbackId = 0x111U,  // 底盘板 -> 云台板：轮温/状态
+  kChassisLinkYawFeedbackId = 0x112U,     // 底盘板 -> 云台板：yaw 电机状态
 };
 
 enum {
   // 轮速用 ×100 而不是旧协议的 ×10000：int16 下 ×10000 只能到 ±3.27 rad/s，
   // M3508 正常转速会饱和。
   kChassisLinkWheelScale = 100,
+  // yaw 指令和反馈是物理量：rad/s、rad。×1000 时 int16 可到 ±32.767，
+  // 分辨率 0.001，覆盖 DM4310 的 ±30 rad/s 和 ±12.5 rad。
+  kChassisLinkYawScale = 1000,
   kChassisLinkOfflineTimeoutMs = 100U,
 };
 
@@ -42,6 +47,20 @@ enum {
 // 状态帧 error_code：bit0 指令超时。
 enum {
   kChassisLinkErrorCommandTimeout = 0x01U,
+};
+
+// 0x101 没有小陀螺位：bit1-3 都保留必须为 0。
+enum {
+  kChassisLinkYawCommandReservedMask = 0x0EU,
+};
+
+// 0x112 flags：bit0 底盘板认为 yaw 指令在线；bit1 达妙反馈在线；
+// bit2 底盘板 IMU 就绪；bit3 保留必须为 0；bit4-7 协议版本 = 1。
+enum {
+  kChassisLinkYawFeedbackCommandOnline = 0x01U,
+  kChassisLinkYawFeedbackMotorOnline = 0x02U,
+  kChassisLinkYawFeedbackChassisImuReady = 0x04U,
+  kChassisLinkYawFeedbackReservedMask = 0x08U,
 };
 
 #pragma pack(push, 1)
@@ -69,6 +88,27 @@ typedef struct {
   uint8_t version;        // kChassisLinkVersion
 } ChassisStatusFeedbackFrame;
 
+// 0x101：云台板 -> 底盘板，8 字节。
+// yaw_rate 是云台板闭环算出的关节角速度指令（rad/s），底盘板直接下发
+// DM4310 速度模式，不再做角速度闭环。
+typedef struct {
+  uint8_t seq;             // 帧序号，+1 回绕
+  uint8_t flags;           // bit0 使能；bit1-3 保留=0；bit4-7 版本=1
+  int16_t yaw_rate;        // rad/s ×1000
+  uint8_t reserved[4];     // 必须 0
+} ChassisYawCommandFrame;
+
+// 0x112：底盘板 -> 云台板，8 字节。
+// angle/omega 是达妙协议反馈值，工程单位由驱动按 J4310 量程换算。
+typedef struct {
+  uint8_t seq;           // 帧序号，+1 回绕
+  uint8_t flags;         // kChassisLinkYawFeedback*
+  uint8_t error_code;    // 达妙错误码（0-15）
+  int16_t angle;         // rad ×1000
+  int16_t omega;         // rad/s ×1000
+  uint8_t temperature;   // MOS 温度（℃）
+} ChassisYawFeedbackFrame;
+
 #pragma pack(pop)
 
 // 帧长是协议的一部分，编译期卡死。
@@ -78,6 +118,10 @@ _Static_assert(sizeof(ChassisWheelFeedbackFrame) == 8,
                "ChassisWheelFeedbackFrame must be 8 bytes");
 _Static_assert(sizeof(ChassisStatusFeedbackFrame) == 8,
                "ChassisStatusFeedbackFrame must be 8 bytes");
+_Static_assert(sizeof(ChassisYawCommandFrame) == 8,
+               "ChassisYawCommandFrame must be 8 bytes");
+_Static_assert(sizeof(ChassisYawFeedbackFrame) == 8,
+               "ChassisYawFeedbackFrame must be 8 bytes");
 
 // 云台板发送的底盘指令（旧协议同名语义）。
 typedef struct {
@@ -104,6 +148,28 @@ typedef struct {
   uint8_t last_seq;
 } ChassisFeedback;
 
+// 云台板发送 / 底盘板接收的 yaw 指令。
+typedef struct {
+  float yaw_rate;         // 关节角速度指令（rad/s）
+  bool enable;            // 0x101 flags bit0
+  uint32_t last_rx_tick;  // 最近一次合法 0x101 的时刻
+  uint32_t rx_frame_count;
+  uint8_t last_seq;
+} ChassisYawCommand;
+
+// 底盘板发送 / 云台板接收的 yaw 反馈。
+typedef struct {
+  float angle;                 // 达妙反馈角（rad）
+  float omega;                 // 达妙反馈角速度（rad/s）
+  uint8_t error_code;          // 达妙错误码
+  uint8_t temperature;         // MOS 温度（℃）
+  bool motor_feedback_online;  // 500 ms 内收到过达妙反馈
+  bool chassis_imu_ready;      // 底盘板 IMU 就绪（决定 0x100 是否按场地系解释）
+  uint32_t last_rx_tick;       // 最近一次合法 0x112 的时刻
+  uint32_t rx_frame_count;
+  uint8_t last_seq;
+} ChassisYawFeedback;
+
 // 链路诊断计数；不参与控制。
 typedef struct {
   uint32_t tx_command_count;
@@ -117,10 +183,17 @@ typedef struct {
   uint32_t rx_seq_gap;
   uint32_t rx_seq_duplicate;
   uint32_t timeout_count;
+  uint32_t tx_yaw_command_count;
+  uint32_t rx_yaw_command_count;
+  uint32_t tx_yaw_feedback_count;
+  uint32_t rx_yaw_feedback_count;
+  uint32_t yaw_timeout_count;
 } ChassisLinkStats;
 
 extern ChassisCommand g_chassis_command;
 extern ChassisFeedback g_chassis_feedback;
+extern ChassisYawCommand g_chassis_yaw_command;
+extern ChassisYawFeedback g_chassis_yaw_feedback;
 
 // 初始化 FDCAN3 并启动链路接收。放在任务上下文（调度器启动后）调用。
 void ChassisLinkInit(void);
@@ -129,18 +202,29 @@ void ChassisLinkInit(void);
 void ChassisLinkSendCommand(float vx, float vy, float wz, bool enable,
                             bool auto_spin);
 
+// 云台板：发送 0x101 yaw 角速度指令，建议 100 Hz。
+void ChassisLinkSendYawCommand(float yaw_rate, bool enable);
+
 // 底盘板：发送 0x110 + 0x111 反馈，建议 100 Hz。
 void ChassisLinkSendFeedback(const float wheel_omega[4],
                              const uint8_t temperature[4], bool link_online,
                              uint8_t error_code);
+
+// 底盘板：发送 0x112 yaw 反馈，建议 100 Hz。
+void ChassisLinkSendYawFeedback(const ChassisYawFeedback *feedback,
+                                bool command_online);
 
 // 超时/在线状态维护，建议 10 ms 调用。
 void ChassisLinkUpdate(void);
 
 bool ChassisLinkIsOnline(void);          // 底盘板：最近指令是否在线
 bool ChassisLinkFeedbackIsOnline(void);  // 云台板：最近反馈是否在线
+bool ChassisLinkIsYawOnline(void);       // 底盘板：最近 yaw 指令是否在线
+bool ChassisLinkYawFeedbackIsOnline(void); // 云台板：最近 yaw 反馈是否在线
 bool ChassisLinkGetCommand(ChassisCommand *out);
 bool ChassisLinkGetFeedback(ChassisFeedback *out);
+bool ChassisLinkGetYawCommand(ChassisYawCommand *out);
+bool ChassisLinkGetYawFeedback(ChassisYawFeedback *out);
 void ChassisLinkGetStats(ChassisLinkStats *out);
 
 #else  // BOARD_LINK_USE_CAN == 0：旧 UART 回退

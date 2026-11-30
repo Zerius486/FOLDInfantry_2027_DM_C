@@ -33,16 +33,24 @@ typedef enum {
 
 static uint8_t g_chassis_link_seq;
 static uint8_t g_chassis_link_feedback_seq;
+static uint8_t g_chassis_link_yaw_seq;
+static uint8_t g_chassis_link_yaw_feedback_seq;
 static volatile bool g_chassis_link_initialized;
 static volatile bool g_chassis_link_has_command;
 static volatile bool g_chassis_link_has_feedback;
+static volatile bool g_chassis_link_has_yaw_command;
+static volatile bool g_chassis_link_has_yaw_feedback;
 static volatile uint32_t g_chassis_link_last_command_tick;
 static volatile uint32_t g_chassis_link_last_status_tick;
+static volatile uint32_t g_chassis_link_last_yaw_command_tick;
+static volatile uint32_t g_chassis_link_last_yaw_feedback_tick;
 static volatile ChassisLinkStats g_chassis_link_stats;
 static FdcanObject *g_chassis_link_fdcan_object;
 
 ChassisCommand g_chassis_command;
 ChassisFeedback g_chassis_feedback;
+ChassisYawCommand g_chassis_yaw_command;
+ChassisYawFeedback g_chassis_yaw_feedback;
 
 static float ChassisLinkClampUnit(float value) {
   if (value != value) {
@@ -53,6 +61,20 @@ static float ChassisLinkClampUnit(float value) {
   }
   if (value < -1.0f) {
     return -1.0f;
+  }
+  return value;
+}
+
+// yaw 物理量限幅：int16 / 1000 的最大值，NaN 归零。
+static float ChassisLinkClampYaw(float value) {
+  if (value != value) {
+    return 0.0f;
+  }
+  if (value > 32.0f) {
+    return 32.0f;
+  }
+  if (value < -32.0f) {
+    return -32.0f;
   }
   return value;
 }
@@ -158,6 +180,41 @@ static void ChassisLinkRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
       break;
     }
 
+    case kChassisLinkYawCommandId: {
+      uint8_t seq = data[0];
+      uint8_t flags = data[1];
+      uint8_t version =
+          (uint8_t)((flags >> kChassisLinkVersionShift) & 0x0FU);
+
+      if (version != (uint8_t)kChassisLinkVersion ||
+          (flags & kChassisLinkYawCommandReservedMask) != 0U) {
+        g_chassis_link_stats.rx_version_error++;
+        return;
+      }
+
+      ChassisLinkSeqResult seq_result = ChassisLinkSeqCheck(
+          seq, g_chassis_yaw_command.last_seq, g_chassis_link_has_yaw_command);
+      if (seq_result != kChassisLinkSeqAccept) {
+        if (seq_result == kChassisLinkSeqDuplicate) {
+          g_chassis_link_stats.rx_seq_duplicate++;
+        } else {
+          g_chassis_link_stats.rx_seq_gap++;
+        }
+        return;
+      }
+
+      g_chassis_yaw_command.yaw_rate =
+          (float)ChassisLinkGetInt16(&data[2]) / (float)kChassisLinkYawScale;
+      g_chassis_yaw_command.enable = (flags & kChassisLinkFlagEnable) != 0U;
+      g_chassis_yaw_command.last_seq = seq;
+      g_chassis_yaw_command.last_rx_tick = now;
+      g_chassis_yaw_command.rx_frame_count++;
+      g_chassis_link_last_yaw_command_tick = now;
+      g_chassis_link_has_yaw_command = true;
+      g_chassis_link_stats.rx_yaw_command_count++;
+      break;
+    }
+
     case kChassisLinkWheelFeedbackId: {
       for (uint32_t i = 0U; i < 4U; i++) {
         g_chassis_feedback.wheel_omega[i] =
@@ -200,6 +257,48 @@ static void ChassisLinkRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
       break;
     }
 
+    case kChassisLinkYawFeedbackId: {
+      uint8_t seq = data[0];
+      uint8_t flags = data[1];
+      uint8_t version =
+          (uint8_t)((flags >> kChassisLinkVersionShift) & 0x0FU);
+
+      if (version != (uint8_t)kChassisLinkVersion ||
+          (flags & kChassisLinkYawFeedbackReservedMask) != 0U) {
+        g_chassis_link_stats.rx_version_error++;
+        return;
+      }
+
+      ChassisLinkSeqResult seq_result = ChassisLinkSeqCheck(
+          seq, g_chassis_yaw_feedback.last_seq, g_chassis_link_has_yaw_feedback);
+      if (seq_result != kChassisLinkSeqAccept) {
+        if (seq_result == kChassisLinkSeqDuplicate) {
+          g_chassis_link_stats.rx_seq_duplicate++;
+        } else {
+          g_chassis_link_stats.rx_seq_gap++;
+        }
+        return;
+      }
+
+      g_chassis_yaw_feedback.angle =
+          (float)ChassisLinkGetInt16(&data[3]) / (float)kChassisLinkYawScale;
+      g_chassis_yaw_feedback.omega =
+          (float)ChassisLinkGetInt16(&data[5]) / (float)kChassisLinkYawScale;
+      g_chassis_yaw_feedback.error_code = data[2];
+      g_chassis_yaw_feedback.temperature = data[7];
+      g_chassis_yaw_feedback.motor_feedback_online =
+          (flags & kChassisLinkYawFeedbackMotorOnline) != 0U;
+      g_chassis_yaw_feedback.chassis_imu_ready =
+          (flags & kChassisLinkYawFeedbackChassisImuReady) != 0U;
+      g_chassis_yaw_feedback.last_seq = seq;
+      g_chassis_yaw_feedback.last_rx_tick = now;
+      g_chassis_yaw_feedback.rx_frame_count++;
+      g_chassis_link_last_yaw_feedback_tick = now;
+      g_chassis_link_has_yaw_feedback = true;
+      g_chassis_link_stats.rx_yaw_feedback_count++;
+      break;
+    }
+
     default:
       g_chassis_link_stats.rx_unknown_id++;
       break;
@@ -213,13 +312,21 @@ void ChassisLinkInit(void) {
 
   memset((void *)&g_chassis_command, 0, sizeof(g_chassis_command));
   memset((void *)&g_chassis_feedback, 0, sizeof(g_chassis_feedback));
+  memset((void *)&g_chassis_yaw_command, 0, sizeof(g_chassis_yaw_command));
+  memset((void *)&g_chassis_yaw_feedback, 0, sizeof(g_chassis_yaw_feedback));
   memset((void *)&g_chassis_link_stats, 0, sizeof(g_chassis_link_stats));
   g_chassis_link_seq = 0U;
   g_chassis_link_feedback_seq = 0U;
+  g_chassis_link_yaw_seq = 0U;
+  g_chassis_link_yaw_feedback_seq = 0U;
   g_chassis_link_has_command = false;
   g_chassis_link_has_feedback = false;
+  g_chassis_link_has_yaw_command = false;
+  g_chassis_link_has_yaw_feedback = false;
   g_chassis_link_last_command_tick = 0U;
   g_chassis_link_last_status_tick = 0U;
+  g_chassis_link_last_yaw_command_tick = 0U;
+  g_chassis_link_last_yaw_feedback_tick = 0U;
 
   // FdcanIndex() 把 &hfdcan3 映射到 2；先指向它，避免初始化瞬间收到帧时
   // 回调看到 NULL。FdcanInit 之后再用句柄核对一次。
@@ -291,6 +398,57 @@ void ChassisLinkSendFeedback(const float wheel_omega[4],
   g_chassis_link_stats.tx_feedback_frame_count += 2U;
 }
 
+void ChassisLinkSendYawCommand(float yaw_rate, bool enable) {
+  if (!g_chassis_link_initialized) {
+    return;
+  }
+
+  uint8_t data[8] = {0};
+  data[0] = g_chassis_link_yaw_seq++;
+  data[1] = (uint8_t)((enable ? kChassisLinkFlagEnable : 0U) |
+                      ((uint8_t)kChassisLinkVersion << kChassisLinkVersionShift));
+  ChassisLinkPutInt16(
+      &data[2],
+      ChassisLinkFloatToInt16(ChassisLinkClampYaw(yaw_rate),
+                              (float)kChassisLinkYawScale));
+
+  FdcanTransmit(&hfdcan3, data, (uint32_t)sizeof(data),
+                (uint32_t)kChassisLinkYawCommandId);
+  g_chassis_link_stats.tx_yaw_command_count++;
+}
+
+void ChassisLinkSendYawFeedback(const ChassisYawFeedback *feedback,
+                                bool command_online) {
+  if (!g_chassis_link_initialized || feedback == NULL) {
+    return;
+  }
+
+  uint8_t data[8] = {0};
+  data[0] = g_chassis_link_yaw_feedback_seq++;
+  data[1] = (uint8_t)((command_online ? kChassisLinkYawFeedbackCommandOnline : 0U) |
+                      (feedback->motor_feedback_online
+                           ? kChassisLinkYawFeedbackMotorOnline
+                           : 0U) |
+                      (feedback->chassis_imu_ready
+                           ? kChassisLinkYawFeedbackChassisImuReady
+                           : 0U) |
+                      ((uint8_t)kChassisLinkVersion << kChassisLinkVersionShift));
+  data[2] = feedback->error_code;
+  ChassisLinkPutInt16(
+      &data[3],
+      ChassisLinkFloatToInt16(ChassisLinkClampYaw(feedback->angle),
+                              (float)kChassisLinkYawScale));
+  ChassisLinkPutInt16(
+      &data[5],
+      ChassisLinkFloatToInt16(ChassisLinkClampYaw(feedback->omega),
+                              (float)kChassisLinkYawScale));
+  data[7] = feedback->temperature;
+
+  FdcanTransmit(&hfdcan3, data, (uint32_t)sizeof(data),
+                (uint32_t)kChassisLinkYawFeedbackId);
+  g_chassis_link_stats.tx_yaw_feedback_count++;
+}
+
 void ChassisLinkUpdate(void) {
   uint32_t now = osKernelGetTickCount();
   uint32_t primask = __get_PRIMASK();
@@ -306,6 +464,15 @@ void ChassisLinkUpdate(void) {
     g_chassis_command.auto_spin = false;
     g_chassis_link_has_command = false;
     g_chassis_link_stats.timeout_count++;
+  }
+
+  if (g_chassis_link_has_yaw_command &&
+      (uint32_t)(now - g_chassis_link_last_yaw_command_tick) >
+          (uint32_t)kChassisLinkOfflineTimeoutMs) {
+    g_chassis_yaw_command.yaw_rate = 0.0f;
+    g_chassis_yaw_command.enable = false;
+    g_chassis_link_has_yaw_command = false;
+    g_chassis_link_stats.yaw_timeout_count++;
   }
 
   if (g_chassis_link_has_feedback &&
@@ -327,11 +494,29 @@ bool ChassisLinkIsOnline(void) {
          (uint32_t)kChassisLinkOfflineTimeoutMs;
 }
 
+bool ChassisLinkIsYawOnline(void) {
+  if (!g_chassis_link_has_yaw_command) {
+    return false;
+  }
+  return (uint32_t)(osKernelGetTickCount() -
+                    g_chassis_link_last_yaw_command_tick) <=
+         (uint32_t)kChassisLinkOfflineTimeoutMs;
+}
+
 bool ChassisLinkFeedbackIsOnline(void) {
   if (!g_chassis_link_has_feedback) {
     return false;
   }
   return (uint32_t)(osKernelGetTickCount() - g_chassis_link_last_status_tick) <=
+         (uint32_t)kChassisLinkOfflineTimeoutMs;
+}
+
+bool ChassisLinkYawFeedbackIsOnline(void) {
+  if (!g_chassis_link_has_yaw_feedback) {
+    return false;
+  }
+  return (uint32_t)(osKernelGetTickCount() -
+                    g_chassis_link_last_yaw_feedback_tick) <=
          (uint32_t)kChassisLinkOfflineTimeoutMs;
 }
 
@@ -359,6 +544,32 @@ bool ChassisLinkGetFeedback(ChassisFeedback *out) {
     __enable_irq();
   }
   return ChassisLinkFeedbackIsOnline();
+}
+
+bool ChassisLinkGetYawCommand(ChassisYawCommand *out) {
+  if (out == NULL) {
+    return false;
+  }
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  *out = g_chassis_yaw_command;
+  if (primask == 0U) {
+    __enable_irq();
+  }
+  return ChassisLinkIsYawOnline();
+}
+
+bool ChassisLinkGetYawFeedback(ChassisYawFeedback *out) {
+  if (out == NULL) {
+    return false;
+  }
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  *out = g_chassis_yaw_feedback;
+  if (primask == 0U) {
+    __enable_irq();
+  }
+  return ChassisLinkYawFeedbackIsOnline();
 }
 
 void ChassisLinkGetStats(ChassisLinkStats *out) {
