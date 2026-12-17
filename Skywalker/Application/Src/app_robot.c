@@ -37,6 +37,7 @@
 #include <string.h>
 
 #include "app_chassis_link.h"
+#include "alg_yaw_encoder.h"
 #include "alg_yaw_velocity.h"
 #include "bsp_fdcan.h"
 #include "cmsis_os2.h"
@@ -86,6 +87,14 @@ static const float kChassisYawMaxAccelRadps2 = 40.0f;
 // yaw 电机方向：实车确认 +1 rad/s 指令的转向；反了就改成 -1.0f。
 static const float kChassisYawDirectionSign = -1.0f;
 
+// 大 Yaw 编码器（DM4310 ±12.5 rad 多圈展开）：用于云台系 -> 底盘系平移变换。
+// zero_angle 为云台前向与底盘前向对齐时的电机角（rad）；direction 将电机角正向
+// 映射到俯视逆时针正的云台相对底盘航向；1:1 直驱对应 reduction_ratio = 1.0。
+static const float kChassisYawEncoderZeroAngleRad = 0.0f;
+static const float kChassisYawEncoderDirectionSign = -1.0f;
+static const float kChassisYawEncoderReductionRatio = 1.0f;
+enum { kChassisYawEncoderMaxGapMs = 300U };
+
 // 临时：首次把达妙控制模式写成速度模式(3)并存储。确认成功后改回 0，
 // 避免每次上电都写一次电机 flash（耐久约 1 万次）。
 enum { kChassisYawSetVelocityMode = 0 };
@@ -126,6 +135,7 @@ static PidConfig g_chassis_imu_heater_pid = {
 typedef struct {
   DjiMotor wheel[kChassisMotorCount];
   DmMotor yaw;
+  YawEncoder yaw_encoder;
   volatile uint32_t yaw_last_rx_tick; // written by FDCAN1 ISR
   volatile bool yaw_fault_latched;     // driver fault requires inspection/restart
   uint32_t yaw_reenable_tick;     // 最近一次补发使能的时刻
@@ -201,11 +211,15 @@ static void ChassisYawRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
   }
   if (std_id == g_chassis_app.yaw.state.master_id ||
       std_id == g_chassis_app.yaw.state.id) {
+    uint32_t now = osKernelGetTickCount();
     DmMotorUpdate(&g_chassis_app.yaw, rx_buffer);
     if (g_chassis_app.yaw.state.error_code >= 8U) {
       g_chassis_app.yaw_fault_latched = true;
     }
-    g_chassis_app.yaw_last_rx_tick = osKernelGetTickCount();
+    (void)YawEncoderUpdate(&g_chassis_app.yaw_encoder,
+                           g_chassis_app.yaw.state.angle,
+                           g_chassis_app.yaw.state.error_code, now);
+    g_chassis_app.yaw_last_rx_tick = now;
   }
 }
 
@@ -242,6 +256,15 @@ static void ChassisInitMotors(void) {
   DmMotorInit(&g_chassis_app.yaw, kDmMotorTypeJ4310, kDmMotorModeVelocity,
               (uint32_t)kChassisYawMotorId, (uint32_t)kChassisYawMasterId);
   g_chassis_app.yaw.state.given_omega = 0.0f;
+
+  YawEncoderConfig yaw_encoder_config = {
+      .position_max = g_chassis_app.yaw.limits.position_max,
+      .zero_angle = kChassisYawEncoderZeroAngleRad,
+      .direction = kChassisYawEncoderDirectionSign,
+      .reduction_ratio = kChassisYawEncoderReductionRatio,
+      .max_gap_ms = (uint32_t)kChassisYawEncoderMaxGapMs,
+  };
+  YawEncoderInit(&g_chassis_app.yaw_encoder, &yaw_encoder_config);
 }
 
 // 通过达妙参数协议把 CTRL_MODE (RID 0x0A) 写成 3=速度模式并存储。
@@ -412,11 +435,34 @@ static void ChassisRampWheelOmega(const float target[kChassisMotorCount]) {
   }
 }
 
-// 归一化 vx/vy/wz -> 场坐标 -> 车体系 -> 正交轮轮速目标 -> 速度环 -> 0x200。
-// 按 v2 显式坐标系标志处理平移；不能按本板 IMU 就绪与否自行猜测输入坐标系。
+// 原子读取大 Yaw 编码器展开后的云台相对底盘航向角（rad，逆时针为正）。
+static bool ChassisGetYawEncoderRelativeAngle(float *angle_out) {
+  if (angle_out == NULL) {
+    return false;
+  }
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  uint32_t now = osKernelGetTickCount();
+  bool fault_latched = g_chassis_app.yaw_fault_latched;
+  bool fresh = YawEncoderIsFresh(&g_chassis_app.yaw_encoder, now,
+                                 (uint32_t)kChassisDmFeedbackTimeoutMs);
+  float angle = g_chassis_app.yaw_encoder.relative_angle;
+  if (primask == 0U) {
+    __enable_irq();
+  }
+  if (fault_latched || !fresh || !isfinite(angle)) {
+    *angle_out = 0.0f;
+    return false;
+  }
+  *angle_out = angle;
+  return true;
+}
+
+// 归一化 vx/vy/wz -> 云台系(编码器)或场地系(IMU)或车体系 -> 正交轮轮速目标 -> 速度环 -> 0x200。
+// 按显式坐标系标志处理平移；不能按本板传感器就绪与否自行猜测输入坐标系。
 static void ChassisControl(const ChassisCommand *cmd) {
-  float field_vx = ChassisClamp(cmd->vx, -1.0f, 1.0f) * kChassisMaxVxMps;
-  float field_vy = ChassisClamp(cmd->vy, -1.0f, 1.0f) * kChassisMaxVyMps;
+  float cmd_vx = ChassisClamp(cmd->vx, -1.0f, 1.0f) * kChassisMaxVxMps;
+  float cmd_vy = ChassisClamp(cmd->vy, -1.0f, 1.0f) * kChassisMaxVyMps;
   float wz = ChassisClamp(cmd->wz, -1.0f, 1.0f) * kChassisMaxOmegaRadps;
 
   // wz 不含小陀螺偏置，由底盘板叠加后重新限幅。
@@ -425,16 +471,28 @@ static void ChassisControl(const ChassisCommand *cmd) {
                       kChassisMaxOmegaRadps);
   }
 
-  float yaw = (cmd->field_relative && g_chassis_app.imu_ready)
-                  ? g_chassis_app.yaw_angle : 0.0f;
-  if (cmd->field_relative && !g_chassis_app.imu_ready) {
-    field_vx = 0.0f;
-    field_vy = 0.0f;
+  float vx = cmd_vx;
+  float vy = cmd_vy;
+  if (cmd->gimbal_relative) {
+    float yaw_rel = 0.0f;
+    if (ChassisGetYawEncoderRelativeAngle(&yaw_rel)) {
+      float cos_yaw = cosf(yaw_rel);
+      float sin_yaw = sinf(yaw_rel);
+      vx = cos_yaw * cmd_vx - sin_yaw * cmd_vy;
+      vy = sin_yaw * cmd_vx + cos_yaw * cmd_vy;
+    }
+  } else if (cmd->field_relative) {
+    if (g_chassis_app.imu_ready) {
+      float yaw = g_chassis_app.yaw_angle;
+      float cos_yaw = cosf(yaw);
+      float sin_yaw = sinf(yaw);
+      vx = cos_yaw * cmd_vx + sin_yaw * cmd_vy;
+      vy = -sin_yaw * cmd_vx + cos_yaw * cmd_vy;
+    } else {
+      vx = 0.0f;
+      vy = 0.0f;
+    }
   }
-  float cos_yaw = cosf(yaw);
-  float sin_yaw = sinf(yaw);
-  float vx = cos_yaw * field_vx + sin_yaw * field_vy;
-  float vy = -sin_yaw * field_vx + cos_yaw * field_vy;
 
   float rotation_speed = wz * kChassisRadiusM;
   float target_omega[kChassisMotorCount];
@@ -565,18 +623,23 @@ void ManagerTaskLoop(void) {
 
   ChassisLinkSendFeedback(wheel_omega, temperature, link_online, error_code);
 
-  // 0x112：yaw 电机遥测 + IMU 就绪位（云台板用它决定 0x100 是否做场地系旋转）。
+  // 0x112：yaw 电机遥测 + IMU 就绪位（云台板用它选择编码器/IMU/车体系）。
   ChassisYawFeedback yaw_feedback = {0};
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
   yaw_feedback.angle = g_chassis_app.yaw.state.angle;
   yaw_feedback.omega = g_chassis_app.yaw.state.omega;
   yaw_feedback.error_code = g_chassis_app.yaw.state.error_code;
   yaw_feedback.temperature =
       ChassisTemperatureToU8(g_chassis_app.yaw.state.temperature_mos);
-  yaw_feedback.chassis_imu_ready = g_chassis_app.imu_ready;
   yaw_feedback.fault_latched = g_chassis_app.yaw_fault_latched;
+  uint32_t yaw_last_rx = g_chassis_app.yaw_last_rx_tick;
+  if (primask == 0U) {
+    __enable_irq();
+  }
+  yaw_feedback.chassis_imu_ready = g_chassis_app.imu_ready;
 
   uint32_t now = osKernelGetTickCount();
-  uint32_t yaw_last_rx = g_chassis_app.yaw_last_rx_tick;
   yaw_feedback.motor_feedback_online =
       yaw_last_rx != 0U &&
       (uint32_t)(now - yaw_last_rx) <= (uint32_t)kChassisDmFeedbackTimeoutMs;

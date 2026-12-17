@@ -35,12 +35,13 @@ enum {
   kChassisLinkOfflineTimeoutMs = 100U,
 };
 
-// 指令 flags：bit0 使能，bit1 小陀螺，bit2 场地系，bit3 保留，bit4-7 协议版本。
+// 指令 flags：bit0 使能，bit1 小陀螺，bit2 场地系，bit3 云台相对系（编码器），bit4-7 协议版本。
 enum {
   kChassisLinkFlagEnable = 0x01U,
   kChassisLinkFlagAutoSpin = 0x02U,
   kChassisLinkFlagFieldRelative = 0x04U,
-  kChassisLinkFlagReservedMask = 0x08U,
+  kChassisLinkFlagGimbalRelative = 0x08U,
+  kChassisLinkFlagReservedMask = 0x00U,
   kChassisLinkVersionShift = 4U,
   kChassisLinkVersion = 3U,
 };
@@ -131,7 +132,8 @@ typedef struct {
   float wz;
   bool enable;
   bool auto_spin;
-  bool field_relative; // v2: otherwise vx/vy are chassis-body values
+  bool field_relative;   // v2/v3: vx/vy are world-frame values
+  bool gimbal_relative;  // v3: vx/vy are gimbal-frame values (transformed by C Yaw encoder)
   uint32_t last_rx_tick;
   uint32_t rx_frame_count;
   uint32_t rx_error_count;
@@ -203,7 +205,8 @@ void ChassisLinkInit(void);
 
 // 云台板：发送 0x100 底盘指令，建议 100 Hz。
 void ChassisLinkSendCommand(float vx, float vy, float wz, bool enable,
-                            bool auto_spin, bool field_relative);
+                            bool auto_spin, bool field_relative,
+                            bool gimbal_relative);
 
 // 云台板：发送 0x101 yaw 角速度指令，建议 100 Hz。
 void ChassisLinkSendYawCommand(float yaw_rate);
@@ -266,7 +269,8 @@ _Static_assert(sizeof(ChassisFeedbackFrame) == 20,
 
 void ChassisLinkInit(void);
 void ChassisLinkSendCommand(float vx, float vy, float wz, bool enable,
-                            bool auto_spin, bool field_relative);
+                            bool auto_spin, bool field_relative,
+                            bool gimbal_relative);
 
 #endif  // BOARD_LINK_USE_CAN
 

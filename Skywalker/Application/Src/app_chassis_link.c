@@ -150,9 +150,12 @@ static void ChassisLinkRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
       uint8_t flags = data[1];
       uint8_t version =
           (uint8_t)((flags >> kChassisLinkVersionShift) & 0x0FU);
+      bool field_relative = (flags & kChassisLinkFlagFieldRelative) != 0U;
+      bool gimbal_relative = (flags & kChassisLinkFlagGimbalRelative) != 0U;
 
       if (version != (uint8_t)kChassisLinkVersion ||
-          (flags & kChassisLinkFlagReservedMask) != 0U) {
+          (flags & kChassisLinkFlagReservedMask) != 0U ||
+          (field_relative && gimbal_relative)) {
         g_chassis_link_stats.rx_version_error++;
         g_chassis_command.rx_error_count++;
         return;
@@ -175,7 +178,8 @@ static void ChassisLinkRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
       g_chassis_command.wz = ChassisLinkInt16ToUnit(ChassisLinkGetInt16(&data[6]));
       g_chassis_command.enable = (flags & kChassisLinkFlagEnable) != 0U;
       g_chassis_command.auto_spin = (flags & kChassisLinkFlagAutoSpin) != 0U;
-      g_chassis_command.field_relative = (flags & kChassisLinkFlagFieldRelative) != 0U;
+      g_chassis_command.field_relative = field_relative;
+      g_chassis_command.gimbal_relative = gimbal_relative;
       g_chassis_command.last_seq = seq;
       g_chassis_command.last_rx_tick = now;
       g_chassis_command.rx_frame_count++;
@@ -352,9 +356,14 @@ void ChassisLinkInit(void) {
 }
 
 void ChassisLinkSendCommand(float vx, float vy, float wz, bool enable,
-                            bool auto_spin, bool field_relative) {
+                            bool auto_spin, bool field_relative,
+                            bool gimbal_relative) {
   if (!g_chassis_link_initialized) {
     return;
+  }
+
+  if (gimbal_relative) {
+    field_relative = false;
   }
 
   uint8_t data[8];
@@ -362,6 +371,7 @@ void ChassisLinkSendCommand(float vx, float vy, float wz, bool enable,
   data[1] = (uint8_t)((enable ? kChassisLinkFlagEnable : 0U) |
                       (auto_spin ? kChassisLinkFlagAutoSpin : 0U) |
                       (field_relative ? kChassisLinkFlagFieldRelative : 0U) |
+                      (gimbal_relative ? kChassisLinkFlagGimbalRelative : 0U) |
                       ((uint8_t)kChassisLinkVersion << kChassisLinkVersionShift));
 
   ChassisLinkPutInt16(
@@ -472,6 +482,8 @@ void ChassisLinkUpdate(void) {
     g_chassis_command.wz = 0.0f;
     g_chassis_command.enable = false;
     g_chassis_command.auto_spin = false;
+    g_chassis_command.field_relative = false;
+    g_chassis_command.gimbal_relative = false;
     g_chassis_link_has_command = false;
     g_chassis_link_stats.timeout_count++;
   }
@@ -628,8 +640,11 @@ void ChassisLinkInit(void) {
 }
 
 void ChassisLinkSendCommand(float vx, float vy, float wz, bool enable,
-                            bool auto_spin, bool field_relative) {
+                            bool auto_spin, bool field_relative,
+                            bool gimbal_relative) {
   ChassisCommandFrame frame;
+  (void)field_relative;
+  (void)gimbal_relative;
   memset(&frame, 0, sizeof(frame));
   frame.head[0] = kCommandHead0;
   frame.head[1] = kCommandHead1;
