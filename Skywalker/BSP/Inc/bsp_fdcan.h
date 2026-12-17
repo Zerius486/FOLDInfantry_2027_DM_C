@@ -21,6 +21,8 @@ typedef struct
   uint8_t rx_buffer[8];            // 接收缓冲区
   uint8_t fifo_active;             // 当前激活的FIFO
   FdcanRxCallback callback;        // 接收回调函数指针
+  volatile uint32_t tx_enqueue_count; // accepted by HAL, not a bus ACK count
+  volatile uint32_t tx_drop_count;    // HAL queue rejection (full/error)
 } FdcanObject;
 
 extern FdcanObject g_fdcan_object[kFdcanNbr];

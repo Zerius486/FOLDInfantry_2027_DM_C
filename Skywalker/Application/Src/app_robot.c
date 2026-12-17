@@ -4,14 +4,14 @@
  * @attention
  * 本工程是双板方案里的**底盘板**：
  *   - 云台板（FOLDInfantry_2027_DM_G）解析 DT7，把归一化的 vx/vy/wz、
- *     使能位和小陀螺位打成 0x100，经 FDCAN3 发给本板；
+ *     使能位和小陀螺位打成 0x100，经 FDCAN2 发给本板；
  *   - 本板跑完整底盘算法，回传 0x110（四轮转速）和 0x111（轮温/链路状态）。
  *
  * 总线分工（与 docs/chassis_link_protocol.md、任务要求一致）：
- *   FDCAN1 —— 4×M3508：反馈 0x201–0x204，控制 0x200（ID1–4 对应 slot0–3）；
- *   FDCAN2 —— 达妙 YAW DM4310（DM-J4310-2EC）：实读 CAN ID 3 / 主机 ID 0x13，
+ *   FDCAN1 —— 达妙 YAW DM4310（DM-J4310-2EC）：实读 CAN ID 3 / 主机 ID 0x13，
  *             速度模式，发送 ID = 0x200 + 3 = 0x203；
- *   FDCAN3 —— 板间链路，由 app_chassis_link.c 独占，本文件不碰。
+ *   FDCAN2 —— 板间链路，由 app_chassis_link.c 独占，本文件不碰；
+ *   FDCAN3 —— 4×M3508：反馈 0x201–0x204，控制 0x200（ID1–4 对应 slot0–3）。
  *
  * 任务分工：
  *   Manager（10 ms）—— ChassisLinkUpdate() + ChassisLinkSendFeedback()
@@ -22,10 +22,9 @@
  *                      yaw 目标置 0。正常时：轮速解算 -> 斜坡/停车清积分 ->
  *                      速度环 -> 0x200，yaw 角速度直写 DM4310 速度模式。
  *
- * 底盘板板载 BMI088（SPI2）负责车体航向：0x100 里的 vx/vy 是云台板旋到
- * 场地系后的值，本板用自身航向旋到车体系；IMU 失效时退化为车头相对，并把
- * 0x112 的 imu_ready 位置 0，云台板会同步停止旋转。陀螺零偏在静止时在线
- * 自学，加热片走 TIM3_CH4。
+ * 底盘板 BMI088（SPI2）提供车体航向和角速度，加热走 TIM3_CH4。
+ * 0x100 v2 显式携带平移坐标系；0x101 v2 携带世界系云台角速度，
+ * 本板减去本地车体角速度后按电机安装方向下发。运行时不从轮速推断静止学零偏。
  *
  * 帧格式、ID、定标、超时全部在 app_chassis_link.c/h 内实现，本文件不重复实现。
  */
@@ -38,6 +37,7 @@
 #include <string.h>
 
 #include "app_chassis_link.h"
+#include "alg_yaw_velocity.h"
 #include "bsp_fdcan.h"
 #include "cmsis_os2.h"
 #include "dev_bmi088.h"
@@ -59,20 +59,18 @@ enum {
   kChassisMotorCount = 4,
   kChassisCanDataLength = 8,
 
-  // FDCAN1：M3508 反馈 0x201–0x204，控制帧 0x200（ID1–4 占 slot0–3）。
+  // FDCAN3：M3508 反馈 0x201–0x204，控制帧 0x200（ID1–4 占 slot0–3）。
   kChassisWheelFeedbackIdBase = 0x201U,
   kChassisWheelCommandId = 0x200U,
 
-  // FDCAN2：达妙 yaw。2026-11-26 实读：CAN ID = 3，Master ID = 0x13
+  // FDCAN1：达妙 yaw。2026-11-26 实读：CAN ID = 3，Master ID = 0x13
   // （反馈帧 CAN ID 0x13、D[0]=0xD3 → 电机 ID 3）。控制 ID = 0x200 + 3 = 0x203。
   kChassisYawMotorId = 0x03U,
   kChassisYawMasterId = 0x13U,
 
-  // 达妙电机上电后必须收到 0xFC 使能帧才进入电机模式；通讯丢失或重新上电
-  // 后会自己退出，所以启动窗口内持续补发、反馈丢失后按周期补发。
-  kChassisDmEnableBootWindowMs = 1000,
+  // 驱动上电独立使能；运动许可只控制速度，不阻止发送使能帧。
   kChassisDmEnableRetryPeriodMs = 100,
-  kChassisDmFeedbackTimeoutMs = 500,
+  kChassisDmFeedbackTimeoutMs = 100,
 };
 
 // 归一化指令 [-1,1] 的量程换算。与云台板发送端约定一致。
@@ -81,17 +79,12 @@ static const float kChassisMaxVyMps = 5.0f;
 static const float kChassisMaxOmegaRadps = 10.0f;
 // 小陀螺偏置由底盘板叠加（0x100 的 wz 不含该偏置）。
 static const float kChassisAutoSpinOmegaRadps = 4.0f;
-// 0x101 的 yaw 指令是云台板闭环后的关节角速度（rad/s）；本板按协议
-// 建议再加一道 ±5 rad/s 硬限幅，防止链路异常值直接打到电机。
+// 0x101 v3 carries joint velocity; retain the existing physical limits.
 static const float kChassisYawMaxRadps = 5.0f;
+static const float kChassisYawMaxAccelRadps2 = 40.0f;
 
 // yaw 电机方向：实车确认 +1 rad/s 指令的转向；反了就改成 -1.0f。
 static const float kChassisYawDirectionSign = -1.0f;
-
-// ===== 临时台架模式：首次确认 DM4310（默认 1，测完必须改回 0）=====
-// 不接云台板、不依赖 0x101，直接给 ±1 rad/s：+1 两秒、-1 两秒、停一秒。
-enum { kChassisYawBenchMode = 0 };
-static const float kChassisYawBenchRadps = 1.0f;
 
 // 临时：首次把达妙控制模式写成速度模式(3)并存储。确认成功后改回 0，
 // 避免每次上电都写一次电机 flash（耐久约 1 万次）。
@@ -109,12 +102,6 @@ static const float kChassisNoRefereeCurrentScale = 0.5f;
 enum { kChassisImuGyroZAxis = 2 };
 static const float kChassisImuYawRateSign = 1.0f;
 static const float kChassisImuHeaterTargetTemperatureC = 40.0f;
-
-// 陀螺零偏在线估计（治"车自己慢慢转"）：上电标定只采一瞬间，若那一刻
-// 板子被碰/在动，零偏会永久偏；静止时用轮速反馈当判据慢慢自学残差。
-static const float kChassisGyroBiasLearnAlpha = 0.005f;   // 2ms 一拍 -> 约 0.4s
-static const float kChassisGyroBiasIdleOmegaRadps = 1.0f; // 轮速超过它算"在动"
-static const float kChassisGyroBiasMotionLimitRadps = 2.0f; // 陀螺明显在转就不学
 
 // 轮速给定斜坡（rad/s²），避免松杆/换向时给定阶跃让轮子冲过零点。
 static const float kChassisWheelRampRadps2 = 600.0f;
@@ -139,8 +126,8 @@ static PidConfig g_chassis_imu_heater_pid = {
 typedef struct {
   DjiMotor wheel[kChassisMotorCount];
   DmMotor yaw;
-  uint32_t yaw_last_rx_tick;      // 最近一次收到 yaw 反馈（0 = 从未收到）
-  uint32_t yaw_enable_start_tick; // 初始化时刻，启动窗口内补发使能
+  volatile uint32_t yaw_last_rx_tick; // written by FDCAN1 ISR
+  volatile bool yaw_fault_latched;     // driver fault requires inspection/restart
   uint32_t yaw_reenable_tick;     // 最近一次补发使能的时刻
 
   // BMI088：车体航向 + 控制周期（轮速斜坡与陀螺积分共用）。
@@ -178,16 +165,6 @@ static uint8_t ChassisTemperatureToU8(float temperature) {
   return (uint8_t)temperature;
 }
 
-static float ChassisWrapPi(float angle) {
-  while (angle > (float)M_PI) {
-    angle -= 2.0f * (float)M_PI;
-  }
-  while (angle < -(float)M_PI) {
-    angle += 2.0f * (float)M_PI;
-  }
-  return angle;
-}
-
 // 0x200：ID1–4 依次放在 4 个 slot，每路 int16 大端（DJI 协议）。
 static void ChassisPackWheelCurrents(uint8_t tx_data[kChassisCanDataLength]) {
   memset(tx_data, 0, kChassisCanDataLength);
@@ -202,8 +179,8 @@ static void ChassisPackWheelCurrents(uint8_t tx_data[kChassisCanDataLength]) {
 // ============================================================================
 // CAN 接收回调（中断上下文，不做阻塞调用）
 // ============================================================================
-// FDCAN1：0x201–0x204 -> M3508 反馈。
-static void ChassisFdcan1RxCallback(uint32_t std_id, uint8_t *rx_buffer) {
+// FDCAN3：0x201–0x204 -> M3508 反馈。
+static void ChassisWheelRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
   if (rx_buffer == NULL) {
     return;
   }
@@ -215,14 +192,19 @@ static void ChassisFdcan1RxCallback(uint32_t std_id, uint8_t *rx_buffer) {
   }
 }
 
-// FDCAN2：达妙 yaw 反馈帧 = 主机 ID 0x13（同时接受 CAN ID 3，便于台架回环）。
-static void ChassisFdcan2RxCallback(uint32_t std_id, uint8_t *rx_buffer) {
-  if (rx_buffer == NULL) {
+// FDCAN1：达妙 yaw 反馈帧 = 主机 ID 0x13（同时接受 CAN ID 3，便于台架回环）。
+static void ChassisYawRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
+  if (rx_buffer == NULL ||
+      g_fdcan_object[0].rx_header.DataLength != FDCAN_DLC_BYTES_8 ||
+      (rx_buffer[0] & 0x0FU) != (uint8_t)kChassisYawMotorId) {
     return;
   }
   if (std_id == g_chassis_app.yaw.state.master_id ||
       std_id == g_chassis_app.yaw.state.id) {
     DmMotorUpdate(&g_chassis_app.yaw, rx_buffer);
+    if (g_chassis_app.yaw.state.error_code >= 8U) {
+      g_chassis_app.yaw_fault_latched = true;
+    }
     g_chassis_app.yaw_last_rx_tick = osKernelGetTickCount();
   }
 }
@@ -268,7 +250,7 @@ static void ChassisInitMotors(void) {
 static void ChassisYawSetVelocityMode(void) {
   uint8_t tx_data[kChassisCanDataLength];
   DmMotorPackDisable(&g_chassis_app.yaw, tx_data);
-  FdcanTransmit(&hfdcan2, tx_data, (uint32_t)kChassisCanDataLength,
+  FdcanTransmit(&hfdcan1, tx_data, (uint32_t)kChassisCanDataLength,
                 DmMotorTxId(&g_chassis_app.yaw));
 
   memset(tx_data, 0, sizeof(tx_data));
@@ -277,80 +259,67 @@ static void ChassisYawSetVelocityMode(void) {
   tx_data[2] = 0x55U;
   tx_data[3] = 0x0AU; // RID_CTRL_MODE
   tx_data[4] = 3U;    // 3 = 速度模式
-  FdcanTransmit(&hfdcan2, tx_data, (uint32_t)kChassisCanDataLength, 0x7FFU);
+  FdcanTransmit(&hfdcan1, tx_data, (uint32_t)kChassisCanDataLength, 0x7FFU);
 
   memset(tx_data, 0, sizeof(tx_data));
   tx_data[0] = (uint8_t)kChassisYawMotorId;
   tx_data[1] = 0U;
   tx_data[2] = 0xAAU; // 存储参数到 flash
   tx_data[3] = 0x01U;
-  FdcanTransmit(&hfdcan2, tx_data, (uint32_t)kChassisCanDataLength, 0x7FFU);
+  FdcanTransmit(&hfdcan1, tx_data, (uint32_t)kChassisCanDataLength, 0x7FFU);
 }
 
 // ============================================================================
 // 达妙 yaw：使能维护与速度帧
 // ============================================================================
-// 上电后启动窗口内每拍补发使能帧；反馈丢失超过 500 ms 后每 100 ms 补发一次。
+// 仅在失能或反馈丢失时每 100 ms 重试；故障不自动恢复。
 // 现象对照：只发一次使能时，遇到"电机启动比板子慢"或那帧丢仲裁，yaw 会一直没劲。
 static void ChassisYawKeepEnabled(void) {
   uint32_t now = osKernelGetTickCount();
-  bool in_boot_window =
-      (uint32_t)(now - g_chassis_app.yaw_enable_start_tick) <=
-      (uint32_t)kChassisDmEnableBootWindowMs;
-  bool feedback_lost =
-      g_chassis_app.yaw_last_rx_tick == 0U ||
-      (uint32_t)(now - g_chassis_app.yaw_last_rx_tick) >
-          (uint32_t)kChassisDmFeedbackTimeoutMs;
-  bool retry_due = (uint32_t)(now - g_chassis_app.yaw_reenable_tick) >=
-                   (uint32_t)kChassisDmEnableRetryPeriodMs;
-  // 达妙 ERR=0 表示失能（不是故障）；即使 CAN 反馈正常也要周期补 0xFC。
-  bool motor_disabled = g_chassis_app.yaw.state.error_code == 0U;
-
-  if (!in_boot_window && !(feedback_lost && retry_due) &&
-      !(motor_disabled && retry_due)) {
+  if (g_chassis_app.yaw_fault_latched ||
+      g_chassis_app.yaw.state.error_code >= 8U) {
     return;
   }
-
+  bool feedback_alive = g_chassis_app.yaw_last_rx_tick != 0U &&
+      (uint32_t)(now - g_chassis_app.yaw_last_rx_tick) <=
+          (uint32_t)kChassisDmFeedbackTimeoutMs;
+  if (feedback_alive && g_chassis_app.yaw.state.error_code == 1U) {
+    return;  // already running: never flood the driver with enable commands
+  }
+  if ((uint32_t)(now - g_chassis_app.yaw_reenable_tick) <
+      (uint32_t)kChassisDmEnableRetryPeriodMs) {
+    return;
+  }
+  // Clear the driver's last velocity BEFORE re-enabling, not afterwards.
   uint8_t tx_data[kChassisCanDataLength] = {0};
+  g_chassis_app.yaw.state.given_omega = 0.0f;
+  DmMotorPackVelocity(&g_chassis_app.yaw, tx_data);
+  FdcanTransmit(&hfdcan1, tx_data, (uint32_t)kChassisCanDataLength,
+                DmMotorTxId(&g_chassis_app.yaw));
   DmMotorPackEnable(&g_chassis_app.yaw, tx_data);
-  FdcanTransmit(&hfdcan2, tx_data, (uint32_t)kChassisCanDataLength,
+  FdcanTransmit(&hfdcan1, tx_data, (uint32_t)kChassisCanDataLength,
                 DmMotorTxId(&g_chassis_app.yaw));
   g_chassis_app.yaw_reenable_tick = now;
 }
 
-// 速度模式下发 yaw 目标：0x101 在线且使能时由云台板闭环给出关节角速度，
-// 否则目标置 0（速度模式下即停车/保持）。
+// 下发已经完成世界系 -> 关节系换算、符号处理和斜率限制的速度目标。
 static void ChassisYawTransmit(void) {
   uint8_t tx_data[kChassisCanDataLength] = {0};
+  uint32_t last_rx = g_chassis_app.yaw_last_rx_tick;
+  if (last_rx == 0U || (uint32_t)(osKernelGetTickCount() - last_rx) >
+          (uint32_t)kChassisDmFeedbackTimeoutMs ||
+      g_chassis_app.yaw.state.error_code != 1U ||
+      g_chassis_app.yaw_fault_latched ||
+      !isfinite(g_chassis_app.yaw.state.given_omega)) {
+    g_chassis_app.yaw.state.given_omega = 0.0f;
+  }
   DmMotorPackVelocity(&g_chassis_app.yaw, tx_data);
-  FdcanTransmit(&hfdcan2, tx_data, (uint32_t)kChassisCanDataLength,
-                DmMotorTxId(&g_chassis_app.yaw));
-}
-
-// 达妙 ERR：0=失能，1=使能正常，8..E 才是故障（8 超压/9 欠压/A 过流/
-// B MOS 过温/C 线圈过温/D 通讯丢失/E 过载）。只有故障才发 0xFB 清错。
-static void ChassisYawClearErrorIfNeeded(void) {
-  if (g_chassis_app.yaw.state.error_code < 8U) {
-    return;
-  }
-  static uint32_t last_clear_tick;
-  uint32_t now = osKernelGetTickCount();
-  if ((uint32_t)(now - last_clear_tick) < 100U) {
-    return;
-  }
-  last_clear_tick = now;
-  uint8_t tx_data[kChassisCanDataLength] = {0};
-  DmMotorPackClearError(&g_chassis_app.yaw, tx_data);
-  FdcanTransmit(&hfdcan2, tx_data, (uint32_t)kChassisCanDataLength,
-                DmMotorTxId(&g_chassis_app.yaw));
-  // 清错后补一帧使能：错误期间发的 0xFC 可能被电机拒绝，需要重新进入电机模式。
-  DmMotorPackEnable(&g_chassis_app.yaw, tx_data);
-  FdcanTransmit(&hfdcan2, tx_data, (uint32_t)kChassisCanDataLength,
+  FdcanTransmit(&hfdcan1, tx_data, (uint32_t)kChassisCanDataLength,
                 DmMotorTxId(&g_chassis_app.yaw));
 }
 
 // ============================================================================
-// BMI088：航向、零偏自学与恒温
+// BMI088：仅供底盘平移坐标读取与恒温，不做运动判稳/标定等待
 // ============================================================================
 static void ChassisInitImu(void) {
   g_chassis_app.imu_status = Bmi088Init(&g_bmi088, &hspi2);
@@ -358,41 +327,15 @@ static void ChassisInitImu(void) {
     Bmi088HeaterInit(&g_bmi088, &htim3, TIM_CHANNEL_4,
                      &g_chassis_imu_heater_pid,
                      kChassisImuHeaterTargetTemperatureC);
-    // 上电标定要求车体静止；失败时 imu_ready 保持 false，底盘退化为车头相对。
-    g_chassis_app.imu_status =
-        Bmi088CalibrateGyroOffset(&g_bmi088, 300U, 1U);
-    g_chassis_app.imu_ready =
-        g_chassis_app.imu_status == kBmi088NoError;
   }
+  g_chassis_app.imu_ready = g_chassis_app.imu_status == kBmi088NoError;
   g_chassis_app.imu_last_tick = osKernelGetTickCount();
 }
 
-// 静止时慢速学习陀螺零偏：轮子反馈为 0、陀螺读数不像真在转时，
-// 把残差按 alpha 补回 gyro_offset，几十毫秒到一秒内自愈。
-static void ChassisGyroBiasLearn(void) {
-  if (!g_bmi088.is_inited) {
-    return;
-  }
-  for (uint8_t i = 0U; i < (uint8_t)kChassisMotorCount; i++) {
-    if (fabsf(g_chassis_app.wheel[i].state.omega) >
-        kChassisGyroBiasIdleOmegaRadps) {
-      return;
-    }
-  }
-  for (uint8_t i = 0U; i < 3U; i++) {
-    if (fabsf(g_bmi088.gyro[i]) > kChassisGyroBiasMotionLimitRadps) {
-      return;
-    }
-  }
-  for (uint8_t i = 0U; i < 3U; i++) {
-    g_bmi088.gyro_offset[i] += kChassisGyroBiasLearnAlpha * g_bmi088.gyro[i];
-  }
-  g_bmi088.is_gyro_offset_inited = true;
-}
 
 // 每 2 ms 调用一次（安全模式下也调用）：
 //   1) 维护 control_dt（轮速斜坡用）；
-//   2) 更新 IMU / 加热，积分航向，静止时学零偏。
+//   2) 更新 IMU / 加热，积分航向。不在运行时吞掉真实旋转去学习偏置。
 // 安全模式下也更新航向，保证恢复使能后场坐标旋转仍然连续。
 static void ChassisImuUpdate(void) {
   uint32_t now = osKernelGetTickCount();
@@ -400,29 +343,22 @@ static void ChassisImuUpdate(void) {
   g_chassis_app.imu_last_tick = now;
   g_chassis_app.control_dt = (float)elapsed_ms * 0.001f;
 
+  // Read only for chassis translation coordinates; no calibration rejection.
+  // None of these IMU fields are prerequisites for manual Yaw movement.
+  g_chassis_app.imu_status = Bmi088Update(&g_bmi088);
+  g_chassis_app.imu_ready = g_chassis_app.imu_status == kBmi088NoError;
   if (!g_chassis_app.imu_ready) {
-    return;
-  }
-
-  Bmi088Status status = Bmi088Update(&g_bmi088);
-  if (g_bmi088.is_heater_enabled) {
-    (void)Bmi088HeaterControl(&g_bmi088);
-  }
-  g_chassis_app.imu_status = status;
-  if (status != kBmi088NoError) {
-    g_chassis_app.imu_ready = false;
     g_chassis_app.yaw_rate = 0.0f;
+    Bmi088HeaterPause(&g_bmi088);
     return;
   }
-
-  ChassisGyroBiasLearn();
-
-  float yaw_rate =
-      kChassisImuYawRateSign * g_bmi088.corrected_gyro[kChassisImuGyroZAxis];
-  g_chassis_app.yaw_rate = yaw_rate;
-  g_chassis_app.yaw_angle = ChassisWrapPi(
-      g_chassis_app.yaw_angle + yaw_rate * (float)elapsed_ms * 0.001f);
+  if (g_bmi088.is_heater_enabled) (void)Bmi088HeaterControl(&g_bmi088);
+  g_chassis_app.yaw_rate = kChassisImuYawRateSign *
+      g_bmi088.corrected_gyro[kChassisImuGyroZAxis];
+  g_chassis_app.yaw_angle = remainderf(g_chassis_app.yaw_angle +
+      g_chassis_app.yaw_rate * g_chassis_app.control_dt, 6.28318530718f);
 }
+
 
 // ============================================================================
 // 底盘控制
@@ -437,9 +373,11 @@ static void ChassisStop(void) {
   }
 
   uint8_t tx_data[kChassisCanDataLength] = {0};
-  FdcanTransmit(&hfdcan1, tx_data, (uint32_t)kChassisCanDataLength,
+  FdcanTransmit(&hfdcan3, tx_data, (uint32_t)kChassisCanDataLength,
                 (uint32_t)kChassisWheelCommandId);
 
+  // 0x100 是整车许可，即使同一拍收到了有效 0x101，也必须停车。
+  g_chassis_app.yaw.state.given_omega = 0.0f;
   ChassisYawTransmit();
 }
 
@@ -475,7 +413,7 @@ static void ChassisRampWheelOmega(const float target[kChassisMotorCount]) {
 }
 
 // 归一化 vx/vy/wz -> 场坐标 -> 车体系 -> 正交轮轮速目标 -> 速度环 -> 0x200。
-// IMU 就绪时按车体航向旋转（摇杆"前"始终是场地前）；IMU 失效时退化为车头相对。
+// 按 v2 显式坐标系标志处理平移；不能按本板 IMU 就绪与否自行猜测输入坐标系。
 static void ChassisControl(const ChassisCommand *cmd) {
   float field_vx = ChassisClamp(cmd->vx, -1.0f, 1.0f) * kChassisMaxVxMps;
   float field_vy = ChassisClamp(cmd->vy, -1.0f, 1.0f) * kChassisMaxVyMps;
@@ -487,7 +425,12 @@ static void ChassisControl(const ChassisCommand *cmd) {
                       kChassisMaxOmegaRadps);
   }
 
-  float yaw = g_chassis_app.imu_ready ? g_chassis_app.yaw_angle : 0.0f;
+  float yaw = (cmd->field_relative && g_chassis_app.imu_ready)
+                  ? g_chassis_app.yaw_angle : 0.0f;
+  if (cmd->field_relative && !g_chassis_app.imu_ready) {
+    field_vx = 0.0f;
+    field_vy = 0.0f;
+  }
   float cos_yaw = cosf(yaw);
   float sin_yaw = sinf(yaw);
   float vx = cos_yaw * field_vx + sin_yaw * field_vy;
@@ -516,7 +459,7 @@ static void ChassisControl(const ChassisCommand *cmd) {
 
   uint8_t tx_data[kChassisCanDataLength] = {0};
   ChassisPackWheelCurrents(tx_data);
-  FdcanTransmit(&hfdcan1, tx_data, (uint32_t)kChassisCanDataLength,
+  FdcanTransmit(&hfdcan3, tx_data, (uint32_t)kChassisCanDataLength,
                 (uint32_t)kChassisWheelCommandId);
 
   ChassisYawTransmit();
@@ -535,24 +478,25 @@ uint32_t ChassisTaskInit(void) {
 
   ChassisInitMotors();
 
-  // FDCAN1（M3508）与 FDCAN2（yaw）；FDCAN3 归板间链路所有。
-  FdcanInit(&hfdcan1, ChassisFdcan1RxCallback);
-  FdcanInit(&hfdcan2, ChassisFdcan2RxCallback);
+  // FDCAN1（yaw）与 FDCAN3（M3508）；FDCAN2 归板间链路所有。
+  FdcanInit(&hfdcan3, ChassisWheelRxCallback);
+  FdcanInit(&hfdcan1, ChassisYawRxCallback);
   if (kChassisYawSetVelocityMode != 0U) {
     ChassisYawSetVelocityMode();
     osDelay(50U); // 等参数写入/存储完成
   }
 
-  // FDCAN3：经典 CAN 链路，收发、超时、seq/DLC/版本检查都在这里注册。
+  // Driver startup is independent of IMU/link/Pitch readiness. Clear the saved
+  // velocity before 0xFC and make the first attempt immediate, even at tick 0.
+  g_chassis_app.yaw_reenable_tick = osKernelGetTickCount() -
+      (uint32_t)kChassisDmEnableRetryPeriodMs;
+  ChassisYawKeepEnabled();
+
+  // FDCAN2：经典 CAN 链路，收发、超时、seq/DLC/版本检查都在这里注册。
   ChassisLinkInit();
 
-  // BMI088（SPI2 + TIM3_CH4 加热）：会阻塞约 300 ms 做上电零偏标定，
-  // 放在链路启动之后，标定期间链路仍在接收 0x100。
+  // 初始化 BMI088 和加热，仅用于底盘平移坐标；无运动判稳或标定等待。
   ChassisInitImu();
-
-  g_chassis_app.yaw_enable_start_tick = osKernelGetTickCount();
-  g_chassis_app.yaw_reenable_tick = 0U;
-  ChassisYawKeepEnabled(); // 立即补发第一帧使能
 
   return (uint32_t)kChassisControlPeriodMs;
 }
@@ -561,44 +505,34 @@ uint32_t ChassisTaskInit(void) {
  * @brief 底盘周期：从板间链路取指令，离线/未使能则安全停车
  */
 void ChassisTaskLoop(void) {
-  // IMU 每拍都更新（安全模式也更新）：航向连续、加热不停、静止时学零偏，
+  // Keep the driver enabled even with no command, no IMU, or folded Pitch.
+  // The control path below still sends JOINT ZERO without motion permission.
+  ChassisYawKeepEnabled();
+
+  // IMU 每拍都更新（安全模式也更新）：航向连续、加热不停，
   // 同时维护轮速斜坡用的 control_dt。
   ChassisImuUpdate();
 
-  // yaw 目标：台架模式直接给 ±1 rad/s；正常模式跟 0x101。
-  if (kChassisYawBenchMode != 0U) {
-    // 使能由 ChassisYawKeepEnabled() 负责（ERR=0 失能时周期补 0xFC）。
-    uint32_t t = osKernelGetTickCount() % 5000U;
-    float target = (t < 2000U) ? kChassisYawBenchRadps
-                   : (t < 4000U) ? -kChassisYawBenchRadps : 0.0f;
-    g_chassis_app.yaw.state.given_omega = kChassisYawDirectionSign * target;
-  } else {
-    // 0x101：yaw 关节角速度由云台板闭环给出，本板只做 DM4310 速度模式下发。
-    // 0x101 有独立的 100 ms 超时；离线或未使能时目标置 0。
-    ChassisYawCommand yaw_cmd;
-    bool yaw_online = ChassisLinkGetYawCommand(&yaw_cmd);
-    if (yaw_online && yaw_cmd.enable) {
-      g_chassis_app.yaw.state.given_omega =
-          kChassisYawDirectionSign *
-          ChassisClamp(yaw_cmd.yaw_rate, -kChassisYawMaxRadps,
-                       kChassisYawMaxRadps);
-    } else {
-      g_chassis_app.yaw.state.given_omega = 0.0f;
-    }
-  }
-
   ChassisCommand cmd;
-  bool online = ChassisLinkGetCommand(&cmd);
-
-  // 达妙 yaw 的使能维护与错误清除与 0x100 链路无关，每拍都保持。
-  ChassisYawKeepEnabled();
-  ChassisYawClearErrorIfNeeded();
-
-  if (!online || !cmd.enable) {
+  if (!ChassisLinkGetCommand(&cmd) || !cmd.enable) {
     ChassisStop();
     return;
   }
 
+  // Direct joint velocity: no IMU input, private Yaw permission, or handshake.
+  ChassisYawCommand yaw_cmd = {0};
+  float rate = ChassisLinkGetYawCommand(&yaw_cmd) ? yaw_cmd.yaw_rate : 0.0f;
+  uint32_t now = osKernelGetTickCount();
+  bool motor_ready = g_chassis_app.yaw_last_rx_tick != 0U &&
+      (uint32_t)(now - g_chassis_app.yaw_last_rx_tick) <=
+          (uint32_t)kChassisDmFeedbackTimeoutMs &&
+      g_chassis_app.yaw.state.error_code == 1U &&
+      !g_chassis_app.yaw_fault_latched;
+  // Keep the existing physical bounds; an explicit zero stops immediately.
+  g_chassis_app.yaw.state.given_omega = rate == 0.0f ? 0.0f : YawJointVelocity(
+      g_chassis_app.yaw.state.given_omega, rate, 0.0f,
+      kChassisYawDirectionSign, kChassisYawMaxRadps, kChassisYawMaxAccelRadps2,
+      (float)kChassisControlPeriodMs * 0.001f, motor_ready);
   ChassisControl(&cmd);
 }
 
@@ -613,7 +547,7 @@ uint32_t ManagerTaskInit(void) {
  * @brief 管理周期：100 ms 超时清零 + 100 Hz 回传 0x110 / 0x111 / 0x112
  */
 void ManagerTaskLoop(void) {
-  // 超过 100 ms 收不到合法 0x100 / 0x101 时清零指令、撤使能。
+  // 超过 100 ms 收不到合法指令时撤运动许可；驱动仍保持零速使能。
   ChassisLinkUpdate();
 
   float wheel_omega[kChassisMotorCount];
@@ -639,6 +573,7 @@ void ManagerTaskLoop(void) {
   yaw_feedback.temperature =
       ChassisTemperatureToU8(g_chassis_app.yaw.state.temperature_mos);
   yaw_feedback.chassis_imu_ready = g_chassis_app.imu_ready;
+  yaw_feedback.fault_latched = g_chassis_app.yaw_fault_latched;
 
   uint32_t now = osKernelGetTickCount();
   uint32_t yaw_last_rx = g_chassis_app.yaw_last_rx_tick;
@@ -646,5 +581,6 @@ void ManagerTaskLoop(void) {
       yaw_last_rx != 0U &&
       (uint32_t)(now - yaw_last_rx) <= (uint32_t)kChassisDmFeedbackTimeoutMs;
 
-  ChassisLinkSendYawFeedback(&yaw_feedback, ChassisLinkIsYawOnline());
+  ChassisLinkSendYawFeedback(&yaw_feedback,
+      ChassisLinkIsYawOnline() && ChassisLinkIsOnline());
 }

@@ -148,8 +148,13 @@ void FdcanTransmit(FDCAN_HandleTypeDef *hfdcan, uint8_t *tx_data,
 
   uint32_t primask = __get_PRIMASK();
   __disable_irq();
-  (void)HAL_FDCAN_AddMessageToTxFifoQ(g_fdcan_object[index].hfdcan, &tx_header,
-                                      tx_buffer);
+  HAL_StatusTypeDef result = HAL_FDCAN_AddMessageToTxFifoQ(
+      g_fdcan_object[index].hfdcan, &tx_header, tx_buffer);
+  if (result == HAL_OK) {
+    g_fdcan_object[index].tx_enqueue_count++;
+  } else {
+    g_fdcan_object[index].tx_drop_count++;
+  }
   if (primask == 0U)
   {
     __enable_irq();

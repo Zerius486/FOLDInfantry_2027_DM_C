@@ -28,6 +28,8 @@ typedef enum
   kBmi088ImuEkfUpdateError = 0x21,      // IMU EKF更新失败
   kBmi088HeaterConfigError = 0x22,      // 恒温控制配置失败
   kBmi088CalibrateMotionError = 0x23,   // 标定过程中检测到运动
+  kBmi088CalibrationPending = 0x24,    // 等待静止窗口完成标定
+  kBmi088SampleTimingError = 0x25,     // 采样间隔过长，等待重新建立有效航向
   kBmi088NoSensor = 0xFF,               // 未检测到传感器或对象无效
 } Bmi088Status;
 
@@ -160,6 +162,8 @@ void Bmi088HeaterInit(Bmi088Object *bmi088, TIM_HandleTypeDef *htim,
                       uint32_t channel, PidConfig *pid_config,
                       float target_temperature);
 void Bmi088HeaterDisable(Bmi088Object *bmi088);
+// Force heater duty to zero without disabling its automatic recovery.
+void Bmi088HeaterPause(Bmi088Object *bmi088);
 float Bmi088HeaterControl(Bmi088Object *bmi088);
 
 #endif // DEV_BMI088_H

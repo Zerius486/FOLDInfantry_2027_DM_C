@@ -1068,13 +1068,16 @@ Bmi088Status Bmi088CalibrateGyroOffset(Bmi088Object *bmi088,
                                        uint32_t sample_delay_ms)
 {
   float gyro_sum[3] = {0.0f, 0.0f, 0.0f};
+  float minimum[3] = {0};
+  float maximum[3] = {0};
+  float candidate[3] = {0};
 
   if (bmi088 == NULL || !bmi088->is_inited || sample_count == 0U)
   {
     return kBmi088NoSensor;
   }
 
-  memset(bmi088->gyro_offset, 0, sizeof(bmi088->gyro_offset));
+  // Raw samples need no offset reset. Preserve old calibration on failure.
   for (uint16_t sample = 0; sample < sample_count; sample++)
   {
     if (!Bmi088ReadRawGyro(bmi088))
@@ -1083,7 +1086,11 @@ Bmi088Status Bmi088CalibrateGyroOffset(Bmi088Object *bmi088,
     }
     for (uint8_t i = 0; i < 3U; i++)
     {
-      gyro_sum[i] += bmi088->gyro_sensitivity * bmi088->raw.gyro[i];
+      float rate = bmi088->gyro_sensitivity * bmi088->raw.gyro[i];
+      if (!isfinite(rate)) return kBmi088NoSensor;
+      gyro_sum[i] += rate;
+      if (sample == 0U || rate < minimum[i]) minimum[i] = rate;
+      if (sample == 0U || rate > maximum[i]) maximum[i] = rate;
     }
     if (sample_delay_ms > 0U)
     {
@@ -1093,8 +1100,13 @@ Bmi088Status Bmi088CalibrateGyroOffset(Bmi088Object *bmi088,
 
   for (uint8_t i = 0; i < 3U; i++)
   {
-    bmi088->gyro_offset[i] = gyro_sum[i] / (float)sample_count;
+    candidate[i] = gyro_sum[i] / (float)sample_count;
+    // Reject observable motion, including fast steady rotation. Arbitrarily
+    // slow rotation cannot be distinguished from bias by this test alone.
+    if (maximum[i] - minimum[i] > 0.05f || fabsf(candidate[i]) > 0.1f)
+      return kBmi088CalibrateMotionError;
   }
+  memcpy(bmi088->gyro_offset, candidate, sizeof(candidate));
   bmi088->is_gyro_offset_inited = true;
 
   return kBmi088NoError;
@@ -1130,18 +1142,20 @@ void Bmi088HeaterInit(Bmi088Object *bmi088, TIM_HandleTypeDef *htim,
  * @brief 关闭BMI088恒温加热控制
  * @param bmi088 BMI088对象指针
  */
-void Bmi088HeaterDisable(Bmi088Object *bmi088)
+void Bmi088HeaterPause(Bmi088Object *bmi088)
 {
-  if (bmi088 == NULL)
-  {
-    return;
-  }
-
+  if (bmi088 == NULL) return;
   if (bmi088->heater_htim != NULL)
   {
     PwmSetDutyRatio(bmi088->heater_htim, bmi088->heater_channel, 0.0f);
   }
   bmi088->heater_duty_ratio = 0.0f;
+}
+
+void Bmi088HeaterDisable(Bmi088Object *bmi088)
+{
+  if (bmi088 == NULL) return;
+  Bmi088HeaterPause(bmi088);
   bmi088->is_heater_enabled = false;
 }
 
